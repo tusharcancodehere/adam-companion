@@ -1,0 +1,82 @@
+"""Unit tests for GenAIRouter key rotation and model cascade."""
+
+from typing import Any
+
+from ai_assistant.llm.router import GenAIRouter
+
+
+class _Err(Exception):
+    def __init__(self, code: int, msg: str) -> None:
+        super().__init__(msg)
+        self.code = code
+
+
+class _Chunk:
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+
+class _FakeModels:
+    def __init__(self, behavior: dict[tuple[str, str], str]) -> None:
+        self._behavior = behavior
+
+    async def generate_content_stream(self, model: str, **kwargs):
+        raise NotImplementedError
+
+
+def _make_client(key: str, behavior: dict[tuple[str, str], str]):
+    class _Models:
+        async def generate_content_stream(self, model: str, **kwargs):
+            outcome = behavior[(key, model)]
+            if outcome == "429":
+                raise _Err(429, "RESOURCE_EXHAUSTED")
+            if outcome == "401":
+                raise _Err(401, "API_KEY_INVALID")
+            if outcome == "503":
+                raise _Err(503, "UNAVAILABLE")
+
+            async def _gen():
+                yield _Chunk(outcome)
+
+            return _gen()
+
+    return type("Client", (), {"aio": type("AIO", (), {"models": _Models()})()})()
+
+
+async def test_router_rotates_key_on_quota() -> None:
+    behavior = {
+        ("k1", "m1"): "429",
+        ("k2", "m1"): "Hello from k2!",
+    }
+    router = GenAIRouter(
+        api_keys=["k1", "k2"],
+        model_chain=["m1", "m2"],
+        client_factory=lambda k: _make_client(k, behavior),
+    )
+    meta: dict[str, Any] = {}
+    out = "".join(
+        [c async for c in router.stream_response([], "sys", telemetry_out=meta)]
+    )
+    assert out == "Hello from k2!"
+    assert meta["telemetry"].key_slot == 1
+    assert meta["telemetry"].model_used == "m1"
+    assert meta["telemetry"].fallback_count == 1
+
+
+async def test_router_cascades_to_backup_model() -> None:
+    behavior = {
+        ("k1", "m1"): "503",
+        ("k1", "m2"): "Fallback model reply",
+    }
+    router = GenAIRouter(
+        api_keys=["k1"],
+        model_chain=["m1", "m2"],
+        client_factory=lambda k: _make_client(k, behavior),
+    )
+    meta: dict[str, Any] = {}
+    out = "".join(
+        [c async for c in router.stream_response([], "sys", telemetry_out=meta)]
+    )
+    assert out == "Fallback model reply"
+    assert meta["telemetry"].model_used == "m2"
+    assert meta["telemetry"].fallback_count == 1
