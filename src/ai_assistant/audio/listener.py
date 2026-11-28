@@ -26,7 +26,7 @@ class SpeechListener:
         loop: asyncio.AbstractEventLoop,
         mute_event: threading.Event,
         vad_threshold: float = 0.5,
-        silence_chunks_to_end: int = 20,  # ~640 ms of silence ends an utterance
+        silence_chunks_to_end: int = 10,  # ~320 ms of silence ends an utterance snappily
     ) -> None:
         self._model_name = model_name
         self._hardware = hardware

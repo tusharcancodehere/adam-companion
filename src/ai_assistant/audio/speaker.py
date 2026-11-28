@@ -68,38 +68,91 @@ class SpeechSpeaker:
 
         self._mute_event.set()
         try:
-            if self._kokoro is not None:
-                samples, sample_rate = await asyncio.to_thread(
-                    self._kokoro.create,
-                    clean,
-                    voice=self._kokoro_voice,
-                    speed=1.03,
-                    lang="en-us",
-                )
-                await asyncio.to_thread(
-                    self._play_blocking, np.asarray(samples, dtype=np.float32), sample_rate
-                )
-            else:
-                await self._speak_edge(clean)
+            pcm = await self._synthesize(clean)
+            if pcm is not None:
+                samples, sample_rate = pcm
+                await asyncio.to_thread(self._play_blocking, samples, sample_rate)
         finally:
             self._mute_event.clear()
+
+    async def speak_stream(self, sentences: asyncio.Queue[str | None]) -> None:
+        # Pipeline synthesis & playback over a single OutputStream so sentences flow with zero gap
+        pcm_q: asyncio.Queue[tuple[np.ndarray, int] | None] = asyncio.Queue(maxsize=4)
+
+        async def _synth_worker() -> None:
+            try:
+                while True:
+                    sentence = await sentences.get()
+                    if sentence is None:
+                        break
+                    clean = sentence.strip()
+                    if not clean:
+                        continue
+                    pcm = await self._synthesize(clean)
+                    if pcm is not None:
+                        await pcm_q.put(pcm)
+            finally:
+                await pcm_q.put(None)
+
+        def _play_worker(loop: asyncio.AbstractEventLoop) -> None:
+            stream: sd.OutputStream | None = None
+            stream_sr = 0
+            try:
+                while True:
+                    fut = asyncio.run_coroutine_threadsafe(pcm_q.get(), loop)
+                    item = fut.result()
+                    if item is None:
+                        break
+                    samples, sr = item
+                    if stream is None or sr != stream_sr:
+                        if stream is not None:
+                            stream.stop()
+                            stream.close()
+                        stream = sd.OutputStream(samplerate=sr, channels=1, dtype="float32")
+                        stream.start()
+                        stream_sr = sr
+                    stream.write(samples.reshape(-1, 1))
+            finally:
+                if stream is not None:
+                    stream.stop()
+                    stream.close()
+
+        self._mute_event.set()
+        loop = asyncio.get_running_loop()
+        synth_task = asyncio.create_task(_synth_worker())
+        try:
+            await asyncio.to_thread(_play_worker, loop)
+            await synth_task
+        finally:
+            if not synth_task.done():
+                synth_task.cancel()
+            self._mute_event.clear()
+
+    async def _synthesize(self, text: str) -> tuple[np.ndarray, int] | None:
+        if self._kokoro is not None:
+            samples, sample_rate = await asyncio.to_thread(
+                self._kokoro.create,
+                text,
+                voice=self._kokoro_voice,
+                speed=1.05,
+                lang="en-us",
+            )
+            return np.asarray(samples, dtype=np.float32), int(sample_rate)
+
+        communicate = edge_tts.Communicate(text, self._edge_voice, rate="+6%")
+        audio_bytes = bytearray()
+        async for chunk in communicate.stream():
+            if chunk["type"] == "audio":
+                audio_bytes.extend(chunk["data"])
+        if not audio_bytes:
+            return None
+        samples, sample_rate = sf.read(io.BytesIO(bytes(audio_bytes)), dtype="float32")
+        return np.asarray(samples, dtype=np.float32), int(sample_rate)
 
     @staticmethod
     def _play_blocking(samples: np.ndarray, sample_rate: int) -> None:
         sd.play(samples, sample_rate)
         sd.wait()
-
-    async def _speak_edge(self, text: str) -> None:
-        communicate = edge_tts.Communicate(text, self._edge_voice, rate="+4%")
-        audio_bytes = bytearray()
-        async for chunk in communicate.stream():
-            if chunk["type"] == "audio":
-                audio_bytes.extend(chunk["data"])
-
-        if not audio_bytes:
-            return
-        samples, sample_rate = sf.read(io.BytesIO(bytes(audio_bytes)), dtype="float32")
-        await asyncio.to_thread(self._play_blocking, samples, sample_rate)
 
 
 if __name__ == "__main__":

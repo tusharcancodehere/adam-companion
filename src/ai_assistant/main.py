@@ -238,27 +238,34 @@ async def run_assistant(settings: Settings) -> None:
 
             ai_state = "thinking"
             splitter = SentenceStreamSplitter()
+            sentence_q: asyncio.Queue[str | None] = asyncio.Queue()
+            speak_task = asyncio.create_task(speaker.speak_stream(sentence_q))
             full_reply: list[str] = []
             meta: dict = {}
 
             try:
+                print(f"[{settings.assistant_name}]: ", end="", flush=True)
                 async for chunk in router.stream_response(
                     format_contents(history, user_text),
                     build_system_prompt(active_name, settings.assistant_name),
                     telemetry_out=meta,
                 ):
                     full_reply.append(chunk)
+                    print(chunk, end="", flush=True)
                     for sentence in splitter.feed(chunk):
                         ai_state = "speaking"
-                        print(f"[{settings.assistant_name}]: {sentence}")
-                        await speaker.speak(sentence)
+                        await sentence_q.put(sentence)
 
                 tail = splitter.flush()
                 if tail:
                     ai_state = "speaking"
-                    print(f"[{settings.assistant_name}]: {tail}")
-                    await speaker.speak(tail)
+                    await sentence_q.put(tail)
+                print()
+                await sentence_q.put(None)
+                await speak_task
             finally:
+                if not speak_task.done():
+                    speak_task.cancel()
                 ai_state = "listening"
             telemetry = meta.get("telemetry")
             await repo.save_message(
