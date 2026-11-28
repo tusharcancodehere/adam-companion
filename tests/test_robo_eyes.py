@@ -1,4 +1,6 @@
-# Unit tests for FluxGarage-style RoboEyes animations and gaze tracking
+# Unit tests for FluxGarage-style RoboEyes animations, gaze tracking, and speed
+import time
+
 from ai_assistant.vision.robo_eyes import RoboEyes
 
 
@@ -28,3 +30,13 @@ def test_robo_eyes_blink_cycle() -> None:
         min_open = min(min_open, eyes._openness)
     assert min_open < 0.2
     assert eyes._openness > 0.9
+
+
+def test_robo_eyes_render_is_fast() -> None:
+    eyes = RoboEyes(width=1280, height=720)
+    t0 = time.perf_counter()
+    for _ in range(20):
+        eyes.step(dt=1 / 60)
+        eyes.render("ADAM")
+    avg_ms = (time.perf_counter() - t0) / 20 * 1000.0
+    assert avg_ms < 15.0, f"Render too slow: {avg_ms:.2f} ms"
