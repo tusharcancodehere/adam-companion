@@ -1,20 +1,54 @@
-"""Runtime hardware detection: prefers CUDA when available and falls back to CPU."""
-
+# Runtime hardware detection: prefers CUDA when available and falls back to CPU
+import ctypes
+import os
+import site
+import sys
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Literal
+
+_DLL_DIRS_REGISTERED = False
 
 
 @dataclass(frozen=True, slots=True)
 class HardwareProfile:
-    """Resolved compute targets for ONNX Runtime and faster-whisper."""
-
     device: Literal["cuda", "cpu"]
     whisper_compute_type: Literal["float16", "int8"]
     onnx_providers: list[str]
 
 
+def register_nvidia_dll_dirs() -> None:
+    # Register nvidia/*/bin folders inside .venv so Windows finds cublas64_12.dll & cudnn64_9.dll
+    global _DLL_DIRS_REGISTERED
+    if _DLL_DIRS_REGISTERED or sys.platform != "win32":
+        return
+    _DLL_DIRS_REGISTERED = True
+
+    added: list[str] = []
+    for sp in site.getsitepackages():
+        nvidia_root = Path(sp) / "nvidia"
+        if not nvidia_root.is_dir():
+            continue
+        for bin_dir in nvidia_root.glob("*/bin"):
+            if bin_dir.is_dir():
+                os.add_dll_directory(str(bin_dir))
+                added.append(str(bin_dir))
+
+    if added:
+        os.environ["PATH"] = os.pathsep.join(added) + os.pathsep + os.environ.get("PATH", "")
+
+
+def _can_load_cublas12() -> bool:
+    if sys.platform != "win32":
+        return True
+    try:
+        ctypes.WinDLL("cublas64_12.dll")
+        return True
+    except OSError:
+        return False
+
+
 def _has_onnx_cuda() -> bool:
-    """Check whether ONNX Runtime exposes a usable CUDA provider."""
     try:
         import onnxruntime as ort
 
@@ -24,21 +58,17 @@ def _has_onnx_cuda() -> bool:
 
 
 def _has_ctranslate2_cuda() -> bool:
-    """Check whether CTranslate2 (faster-whisper backend) sees at least one CUDA GPU."""
     try:
         import ctranslate2
 
-        return ctranslate2.get_cuda_device_count() > 0
+        return ctranslate2.get_cuda_device_count() > 0 and _can_load_cublas12()
     except Exception:
         return False
 
 
 def resolve_hardware(preference: Literal["auto", "cuda", "cpu"] = "auto") -> HardwareProfile:
-    """Select CUDA if requested/available, otherwise fall back cleanly to CPU.
-
-    Even when preference is 'cuda', we still guard against missing GPU drivers or
-    CPU-only wheels so the application degrades gracefully instead of crashing.
-    """
+    # Select CUDA if requested and DLLs are loadable, otherwise fall back cleanly to CPU
+    register_nvidia_dll_dirs()
     if preference == "cpu":
         return HardwareProfile(
             device="cpu",

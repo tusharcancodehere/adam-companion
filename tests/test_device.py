@@ -28,3 +28,8 @@ def test_auto_selects_cuda_when_available(monkeypatch) -> None:
     assert profile.device == "cuda"
     assert profile.whisper_compute_type == "float16"
     assert profile.onnx_providers == ["CUDAExecutionProvider", "CPUExecutionProvider"]
+
+
+def test_missing_cublas_forces_whisper_cpu_fallback(monkeypatch) -> None:
+    monkeypatch.setattr(device, "_can_load_cublas12", lambda: False)
+    assert device._has_ctranslate2_cuda() is False

@@ -28,6 +28,7 @@ class SpeechListener:
         vad_threshold: float = 0.5,
         silence_chunks_to_end: int = 20,  # ~640 ms of silence ends an utterance
     ) -> None:
+        self._model_name = model_name
         self._hardware = hardware
         self._out_queue = out_queue
         self._loop = loop
@@ -36,6 +37,7 @@ class SpeechListener:
         self._silence_chunks_to_end = silence_chunks_to_end
 
         self._vad = load_silero_vad()
+        self._device = hardware.device
         self._whisper = WhisperModel(
             model_name,
             device=hardware.device,
@@ -101,20 +103,37 @@ class SpeechListener:
                     speech_buffer.clear()
                     in_speech = False
                     silence_count = 0
-                    self._transcribe_and_emit(audio)
+                    try:
+                        self._transcribe_and_emit(audio)
+                    except Exception as exc:
+                        print(f"[Listener] Transcription error (ignored): {exc}")
 
-    def _transcribe_and_emit(self, audio: np.ndarray) -> None:
-        # Ignore tiny accidental clicks under 0.35s
-        if len(audio) < int(self.SAMPLE_RATE * 0.35):
-            return
-
+    def _run_whisper(self, audio: np.ndarray) -> str:
         segments, _ = self._whisper.transcribe(
             audio,
             beam_size=1,
             vad_filter=False,
             language="en",
         )
-        text = " ".join(seg.text.strip() for seg in segments).strip()
+        return " ".join(seg.text.strip() for seg in segments).strip()
+
+    def _transcribe_and_emit(self, audio: np.ndarray) -> None:
+        # Ignore tiny accidental clicks under 0.35s
+        if len(audio) < int(self.SAMPLE_RATE * 0.35):
+            return
+
+        try:
+            text = self._run_whisper(audio)
+        except RuntimeError as exc:
+            msg = str(exc).lower()
+            if self._device == "cuda" and any(k in msg for k in ("cublas", "cudnn", "cuda")):
+                print(f"[Listener] CUDA error ({exc}); hot-swapping Whisper to CPU int8...")
+                self._device = "cpu"
+                self._whisper = WhisperModel(self._model_name, device="cpu", compute_type="int8")
+                text = self._run_whisper(audio)
+            else:
+                raise
+
         if text:
             self._loop.call_soon_threadsafe(self._out_queue.put_nowait, text)
 
