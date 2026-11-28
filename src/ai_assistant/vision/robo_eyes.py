@@ -269,6 +269,21 @@ class RoboEyes:
                 col = tuple(int(c * (0.45 + 0.55 * phase)) for c in self.eye_color)
                 cv2.circle(out, (dx, dy), dot_r, col, -1, cv2.LINE_AA)
             uy1 = max(uy1, min(self.height, dy + 16))
+        elif self.mood == "happy":
+            # Subtle speaking wave bars below eyes so user clearly sees Adam is mid-utterance
+            dy = cy + self._base_h // 2 + 54
+            for i in range(5):
+                amp = int(5 + 10 * abs(math.sin(now * 11.0 + i * 0.85)))
+                bx = self.width // 2 + (i - 2) * 18
+                cv2.line(
+                    out,
+                    (bx, dy - amp),
+                    (bx, dy + amp),
+                    self.eye_color,
+                    4,
+                    cv2.LINE_AA,
+                )
+            uy1 = max(uy1, min(self.height, dy + 20))
 
         self._prev_roi = (ux0, uy0, ux1, uy1)
 

@@ -16,7 +16,7 @@ if _SRC_DIR not in sys.path:
 
 import cv2  # noqa: E402
 
-from ai_assistant.audio import SentenceStreamSplitter, SpeechListener, SpeechSpeaker  # noqa: E402
+from ai_assistant.audio import SpeechListener, SpeechSpeaker  # noqa: E402
 from ai_assistant.config import Settings  # noqa: E402
 from ai_assistant.db import Repository, open_db  # noqa: E402
 from ai_assistant.device import resolve_hardware  # noqa: E402
@@ -164,7 +164,8 @@ async def run_assistant(settings: Settings) -> None:
                     latest_recognition.confidence,
                     latest_recognition.status,
                 )
-            await asyncio.sleep(0.03)
+            # ~6-7 Hz recognition leaves plenty of CPU headroom for 144Hz eyes & Kokoro TTS
+            await asyncio.sleep(0.15)
 
     async def render_loop() -> None:
         # Render RoboEyes at native monitor Hz (>= 60 Hz) using real elapsed dt
@@ -237,9 +238,6 @@ async def run_assistant(settings: Settings) -> None:
             await repo.save_message(session_id, "user", user_text, user_id=active_uid)
 
             ai_state = "thinking"
-            splitter = SentenceStreamSplitter()
-            sentence_q: asyncio.Queue[str | None] = asyncio.Queue()
-            speak_task = asyncio.create_task(speaker.speak_stream(sentence_q))
             full_reply: list[str] = []
             meta: dict = {}
 
@@ -252,20 +250,13 @@ async def run_assistant(settings: Settings) -> None:
                 ):
                     full_reply.append(chunk)
                     print(chunk, end="", flush=True)
-                    for sentence in splitter.feed(chunk):
-                        ai_state = "speaking"
-                        await sentence_q.put(sentence)
-
-                tail = splitter.flush()
-                if tail:
-                    ai_state = "speaking"
-                    await sentence_q.put(tail)
                 print()
-                await sentence_q.put(None)
-                await speak_task
+
+                reply_text = "".join(full_reply).strip()
+                if reply_text:
+                    ai_state = "speaking"
+                    await speaker.speak(reply_text)
             finally:
-                if not speak_task.done():
-                    speak_task.cancel()
                 ai_state = "listening"
             telemetry = meta.get("telemetry")
             await repo.save_message(
