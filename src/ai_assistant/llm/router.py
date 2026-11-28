@@ -57,7 +57,12 @@ class GenAIRouter:
         if not model_chain:
             raise ValueError("model_chain must contain at least one Gemini model name.")
 
-        factory = client_factory or (lambda key: genai.Client(api_key=key))
+        factory = client_factory or (
+            lambda key: genai.Client(
+                api_key=key,
+                http_options=types.HttpOptions(api_version="v1beta"),
+            )
+        )
         self._slots = [
             KeySlot(index=i, api_key=key, client=factory(key))
             for i, key in enumerate(api_keys)
@@ -121,6 +126,7 @@ class GenAIRouter:
 
                     fallbacks += 1
                     kind = _classify_error(exc)
+                    print(f"[Router] {model} (key #{slot.index}) failed ({kind}): {exc}")
                     if kind == "auth":
                         slot.invalid = True
                     elif kind == "quota":
