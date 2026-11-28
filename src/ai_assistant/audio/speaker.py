@@ -1,0 +1,107 @@
+"""Human-like neural TTS speaker (kokoro-onnx primary, edge-tts fallback)."""
+
+import io
+import re
+import threading
+from pathlib import Path
+from typing import Literal
+
+import edge_tts
+import numpy as np
+import sounddevice as sd
+import soundfile as sf
+
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
+
+
+class SentenceStreamSplitter:
+    """Buffers streamed LLM text tokens and yields complete sentences for low-latency TTS."""
+
+    def __init__(self) -> None:
+        self._buffer = ""
+
+    def feed(self, chunk: str) -> list[str]:
+        """Append a text chunk and return any completed sentences."""
+        self._buffer += chunk
+        parts = _SENTENCE_SPLIT_RE.split(self._buffer)
+        if len(parts) <= 1:
+            return []
+        self._buffer = parts[-1]
+        return [p.strip() for p in parts[:-1] if p.strip()]
+
+    def flush(self) -> str:
+        """Return any remaining buffered text at the end of a response."""
+        rem = self._buffer.strip()
+        self._buffer = ""
+        return rem
+
+
+class SpeechSpeaker:
+    """Synthesizes engaging, natural speech and gates the mic during playback."""
+
+    def __init__(
+        self,
+        engine: Literal["kokoro", "edge"] = "kokoro",
+        kokoro_voice: str = "am_michael",
+        edge_voice: str = "en-US-AndrewMultilingualNeural",
+        kokoro_model_path: Path = Path("models/kokoro-v1.0.onnx"),
+        kokoro_voices_path: Path = Path("models/voices-v1.0.bin"),
+        mute_event: threading.Event | None = None,
+    ) -> None:
+        self._engine = engine
+        self._kokoro_voice = kokoro_voice
+        self._edge_voice = edge_voice
+        self._mute_event = mute_event or threading.Event()
+        self._kokoro = None
+
+        if engine == "kokoro" and kokoro_model_path.exists() and kokoro_voices_path.exists():
+            from kokoro_onnx import Kokoro
+
+            self._kokoro = Kokoro(str(kokoro_model_path), str(kokoro_voices_path))
+
+    async def speak(self, text: str) -> None:
+        """Speak one sentence or utterance, muting the listener during playback."""
+        clean = text.strip()
+        if not clean:
+            return
+
+        self._mute_event.set()
+        try:
+            if self._kokoro is not None:
+                samples, sample_rate = self._kokoro.create(
+                    clean, voice=self._kokoro_voice, speed=1.03, lang="en-us"
+                )
+                sd.play(np.asarray(samples, dtype=np.float32), sample_rate)
+                sd.wait()
+            else:
+                await self._speak_edge(clean)
+        finally:
+            self._mute_event.clear()
+
+    async def _speak_edge(self, text: str) -> None:
+        communicate = edge_tts.Communicate(text, self._edge_voice, rate="+4%")
+        audio_bytes = bytearray()
+        async for chunk in communicate.stream():
+            if chunk["type"] == "audio":
+                audio_bytes.extend(chunk["data"])
+
+        if not audio_bytes:
+            return
+        samples, sample_rate = sf.read(io.BytesIO(bytes(audio_bytes)), dtype="float32")
+        sd.play(samples, sample_rate)
+        sd.wait()
+
+
+if __name__ == "__main__":
+    splitter = SentenceStreamSplitter()
+    out = splitter.feed("Hey Tushar! I'm online and ")
+    out += splitter.feed("ready to help. What are we building?")
+    tail = splitter.flush()
+    if tail:
+        out.append(tail)
+    assert out == [
+        "Hey Tushar!",
+        "I'm online and ready to help.",
+        "What are we building?",
+    ], f"Unexpected split: {out}"
+    print("speaker.py self-test passed:", out)
