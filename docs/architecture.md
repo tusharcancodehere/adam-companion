@@ -1,37 +1,33 @@
-# Architecture Overview
+# How Adam Works
 
-Adam runs three decoupled pipelines inside a single `asyncio` process so camera tracking, voice capture, and cloud LLM streaming never block each other.
+Instead of doing one thing at a time (which would make the eyes freeze while he thinks or talks), Adam runs three independent loops side by side:
 
 ```mermaid
 flowchart LR
-    Cam["720p30fps Camera (CAP_DSHOW)"] --> Rec["FaceRecognizer (InsightFace + FaceMatcher)"]
-    Rec -->|"Gaze (nx, ny) + State"| Eyes["Full-Screen RoboEyes"]
-    Rec -->|"Recognition Events"| DB["SQLite (WAL Mode)"]
+    Cam["Webcam (720p)"] --> Eyes["Face Match + RoboEyes Screen"]
+    Eyes --> DB["SQLite Memory"]
 
-    Mic["Mic 16kHz + Silero VAD"] --> STT["faster-whisper (CUDA -> CPU)"]
-    STT -->|"UserUtterance"| Orch["Async Voice Loop"]
-
-    Orch <--> DB
-    Orch --> Router["GenAIRouter (Key Pool + Model Cascade)"]
-    Router -->|"Sentence Chunks"| TTS["Kokoro ONNX / Edge-TTS"]
-    TTS -->|"Mute Gate"| Mic
+    Mic["Microphone"] --> Listen["Speech to Text (Local)"]
+    Listen --> Brain["Gemini Router (With Backups)"]
+    Brain <--> DB
+    Brain --> Speak["Voice Output (Local)"]
+    Speak -. "Mutes mic while talking" .-> Mic
 ```
 
-## Subsystems
+## The 4 Parts in Plain English
 
-### 1. Vision & RoboEyes (`src/ai_assistant/vision/`)
-- **`camera.py`:** Background thread reading `1280x720 @ 30fps` frames into a latest-frame buffer.
-- **`recognizer.py`:** Downscales frames to `640x360` for `InsightFace` (`buffalo_sc`), locks onto the **first-seen** face via `select_primary_face()`, and applies cosine threshold, 2nd-best margin, EMA smoothing, and lock/unlock hysteresis.
-- **`robo_eyes.py`:** Renders full-screen OLED-style rounded eyes with continuous gaze lerping, randomized blinking, idle look-around, and a `thinking` animation while waiting for Gemini.
-- **`hud.py`:** Optional corner PiP overlay (`[C]` key) showing the live confidence meter, FPS, compute device, and active model.
+### 1. Eyes & Face Memory (`src/ai_assistant/vision/`)
+- **Camera (`camera.py`):** Grabs fresh `720p` frames in the background so the screen stays smooth.
+- **Face Match (`recognizer.py`):** Recognizes *who* you are locally and locks onto the first person he sees. If you step away briefly, he waits a moment before resetting so blinking or turning your head doesn't break the lock.
+- **RoboEyes (`robo_eyes.py`):** Draws Adam's full-screen eyes—blinking naturally, following your movement, looking around when nobody is there, and showing a thinking animation while waiting for a reply.
 
-### 2. Audio (`src/ai_assistant/audio/`)
-- **`listener.py`:** Streams 16 kHz mono audio through `silero-vad` and transcribes speech locally with `faster-whisper`. Automatically mutes while Adam is speaking and hot-swaps to `cpu / int8` if a CUDA runtime error occurs.
-- **`speaker.py`:** Splits streamed LLM tokens at sentence boundaries (`SentenceStreamSplitter`) and plays audio in worker threads via `asyncio.to_thread()` using `kokoro-onnx` (or `edge-tts` fallback).
+### 2. Ears & Voice (`src/ai_assistant/audio/`)
+- **Ears (`listener.py`):** Waits quietly until it hears a real human voice (ignoring room noise), then turns your speech into text locally. While Adam is speaking, his mic mutes automatically so he never talks to himself.
+- **Voice (`speaker.py`):** Speaks each sentence as soon as it's ready instead of waiting for a whole paragraph. Uses `kokoro-onnx` locally by default, or `edge-tts` if local voice files aren't present.
 
-### 3. LLM Router (`src/ai_assistant/llm/`)
-- **`router.py`:** Cycles through `GEMINI_API_KEYS` (putting `429` keys on cooldown and disabling `401`/`403` keys) and cascades through `GEMINI_MODEL_CHAIN` on exhaustion or `5xx` errors.
-- **`prompts.py`:** Injects the locked user's name and enforces concise, spoken-word formatting for TTS.
+### 3. Thinking & Backup Keys (`src/ai_assistant/llm/`)
+- **Router (`router.py`):** Sends your question to Gemini. If one API key hits its limit, it quietly switches to your next key or steps down to a faster backup model—no crash, no interruption.
+- **Personality (`prompts.py`):** Reminds Adam to speak like a friendly human (short, natural sentences with no markdown symbols).
 
-### 4. Persistence (`src/ai_assistant/db/`)
-- **`connection.py` & `repository.py`:** Async `aiosqlite` with `PRAGMA journal_mode=WAL;` storing `users`, `face_embeddings`, `sessions`, `recognition_events`, and `messages` (with `model_used`, `key_slot`, and `latency_ms` telemetry).
+### 4. Local Memory (`src/ai_assistant/db/`)
+- **SQLite (`repository.py`):** Keeps your enrolled face data and recent chat history in one local file (`data/assistant.db`) so Adam remembers the flow of your conversation.

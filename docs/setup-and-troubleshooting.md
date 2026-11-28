@@ -1,29 +1,31 @@
-# Setup & Troubleshooting
+# Setup & Common Fixes
 
-## 1. Environment & Dependencies
-This project uses `mise` to pin Python `3.12` and `uv` to manage `.venv` and `uv.lock`:
+## First-Time Setup
+Run these two commands in the project folder:
 ```powershell
 mise install
 uv sync
 ```
-On Windows, `uv sync` also installs `nvidia-cublas-cu12`, `nvidia-cudnn-cu12`, and `nvidia-cuda-runtime-cu12` inside `.venv` so `faster-whisper` can use CUDA `float16` without a system-wide CUDA Toolkit installer.
+This sets up Python `3.12` and installs everything inside `.venv`—including the NVIDIA GPU libraries for fast local speech recognition. If a machine doesn't have an NVIDIA GPU, Adam automatically runs on the CPU instead.
 
-## 2. Kokoro ONNX Voice Models
-Local TTS expects these two files inside `models/`:
+## Voice Files (`models/`)
+For offline, human-sounding speech, Adam looks for two files in `models/`:
 - `models/kokoro-v1.0.onnx`
 - `models/voices-v1.0.bin`
 
-If either file is missing, `SpeechSpeaker` automatically falls back to `edge-tts`.
+If they aren't there, he automatically falls back to `edge-tts` (which uses an internet connection).
 
-## 3. Common Issues
+---
 
-### `ModuleNotFoundError: No module named 'ai_assistant'`
-- **Cause:** Running `main.py` with the global system Python instead of `.venv`.
-- **Fix:** Always run via `uv run python src/ai_assistant/main.py` (or `.\.venv\Scripts\python.exe src\ai_assistant\main.py`). `.vscode/settings.json` is also configured to point VS Code to `.venv\Scripts\python.exe`.
+## Quick Fixes
 
-### `cublas64_12.dll is not found`
-- **Cause:** Missing CUDA 12 runtime DLLs on `PATH`.
-- **Fix:** Run `uv sync` so the `nvidia-*-cu12` wheels are installed in `.venv`; `device.py` registers `nvidia/*/bin` automatically at startup, and `listener.py` hot-swaps to `cpu / int8` if CUDA still fails.
+### "No module named 'ai_assistant'"
+- **Why:** Your editor ran the global Python instead of the project's `.venv`.
+- **Fix:** Run with `uv run python src/ai_assistant/main.py` (or select `.venv\Scripts\python.exe` in VS Code).
 
-### Camera Not Opening or Wrong Resolution
-- Adjust `CAMERA_INDEX` (`0`, `1`, ...) in `.env`. On Windows, `CameraStream` uses `cv2.CAP_DSHOW` for fast `1280x720 @ 30fps` startup.
+### Stopped listening or "cublas64_12.dll not found"
+- **Why:** The GPU speech engine couldn't find its CUDA 12 libraries.
+- **Fix:** Run `uv sync` to pull the bundled CUDA libraries into `.venv`. Even if CUDA fails mid-chat, Adam now automatically switches speech recognition to CPU so he keeps listening.
+
+### Camera won't open
+- **Fix:** If you have more than one webcam (or a virtual camera), change `CAMERA_INDEX=0` to `1` in your `.env` file.

@@ -1,62 +1,52 @@
-# Adam — Local Face-Tracking & Voice AI Assistant
+# Adam — Your Local Face-Tracking Voice Assistant
 
-**Adam** is a full-screen, interactive AI companion built in Python 3.12. He renders animated **RoboEyes** that smoothly follow the first-seen human on a `720p @ 30fps` camera, listens locally with **Silero VAD + faster-whisper**, responds via a failsafe **Gemini (`google-genai`)** router, speaks with **Kokoro ONNX** neural TTS, and persists history in **SQLite (WAL mode)**.
+Meet **Adam**. When you start the app, Adam opens full-screen with a pair of animated eyes that look at you, follow you as you move, listen when you speak, and answer out loud in a natural human voice.
 
-## Key Features
-- **Full-Screen RoboEyes UI:** Smooth gaze tracking, randomized blinking, idle look-around, and animated thinking indicators while gathering API responses.
-- **First-Seen Human Recognition:** `InsightFace` (`buffalo_sc`) embeddings + deterministic cosine matching, 2nd-best margin check, EMA confidence smoothing, and hysteresis lock/unlock.
-- **CUDA-First with CPU Fallback:** Automatically uses your NVIDIA GPU (`float16` Whisper) via bundled CUDA 12 runtime wheels and falls back cleanly to `cpu / int8` if CUDA is unavailable.
-- **Local Voice Pipeline:** `sounddevice` + `silero-vad` + `faster-whisper` STT, paired with `kokoro-onnx` (or `edge-tts` fallback) and mic mute-gating during playback.
-- **Failsafe `google-genai` Router:** Rotates across multiple `GEMINI_API_KEYS` on `429` quota limits and cascades down `GEMINI_MODEL_CHAIN`.
+## What Adam Does
+- **Looks at you:** Uses your webcam (`720p @ 30fps`) to recognize your face locally and locks onto the first person he sees—so someone walking behind you won't steal his attention.
+- **Shows when he's thinking:** While fetching an answer, Adam's eyes glance up with a gentle thinking animation so you always know he heard you.
+- **Listens & speaks naturally:** Listens locally on your machine (`faster-whisper`) and replies out loud (`kokoro-onnx`) without sending your raw mic audio or camera feed to the cloud.
+- **Stays online:** Rotates through your Gemini API keys and backup models automatically if one hits a rate limit.
+- **Remembers the conversation:** Saves your face profile and chat history in a simple local database (`SQLite`).
 
-## Quickstart
+## Get Started in 4 Steps
 
-1. **Install tools & dependencies (`mise` + `uv`):**
+1. **Install Python & packages:**
    ```powershell
    mise install
    uv sync
    ```
-2. **Configure `.env`:**
+2. **Add your Gemini API key(s) in `.env`:**
    ```ini
    GEMINI_API_KEYS=your_key_1,your_key_2
-   GEMINI_MODEL_CHAIN=gemini-3.8-flash,gemini-3.6-flash,gemini-4-hydrogen,gemini-3.5-flash-lite,gemini-2.5-flash-lite,gemini-2.5-flash
-   DEVICE_PREFERENCE=auto
-   TTS_ENGINE=kokoro
    ```
-3. **Enroll your face:**
+3. **Introduce yourself (one-time face scan):**
    ```powershell
    uv run python -m ai_assistant enroll --name "Tushar"
    ```
-4. **Launch Adam (Full-Screen):**
+4. **Wake Adam up:**
    ```powershell
    uv run python src/ai_assistant/main.py
    ```
-   - Press **`C`** to toggle the corner PiP camera + confidence meter HUD.
-   - Press **`Q`** or **`Esc`** to exit cleanly.
+   - Press **`C`** anytime to peek at the camera view & recognition confidence in the corner.
+   - Press **`Q`** or **`Esc`** to close.
 
-## Project Structure
+## Where Everything Lives
 ```text
 project-ai/
-├── docs/                   # Architecture & setup documentation
-├── models/                 # Local Kokoro ONNX model & voice weights (gitignored)
+├── docs/                   # Simple guides on how Adam works & troubleshooting
+├── models/                 # Local voice files for Kokoro TTS
 ├── src/ai_assistant/
-│   ├── audio/              # Silero VAD + faster-whisper STT & Kokoro/Edge TTS
-│   ├── db/                 # SQLite WAL connection & repository
-│   ├── llm/                # google-genai key/model failover router & Adam prompts
-│   ├── vision/             # 720p30fps camera, InsightFace recognizer, HUD, RoboEyes
-│   ├── config.py           # Pydantic settings
-│   ├── device.py           # CUDA-first / CPU-fallback hardware resolver
-│   └── main.py             # Async orchestrator & CLI entrypoint
-└── tests/                  # Pytest unit test suite
+│   ├── audio/              # Mic listening & voice speaking
+│   ├── db/                 # Local SQLite memory
+│   ├── llm/                # Gemini connection & backup switching
+│   ├── vision/             # Webcam, face matching & RoboEyes screen
+│   ├── config.py           # Settings loaded from .env
+│   ├── device.py           # Picks GPU (CUDA) if ready, or CPU safely
+│   └── main.py             # Starts everything together
+└── tests/                  # Automated checks
 ```
 
-## Development & Checks
-```powershell
-uv run pytest -v
-uv run ruff check .
-```
-Each module under `src/ai_assistant/` also includes an `if __name__ == "__main__":` self-test block.
-
-## Further Reading
-- [Architecture Overview](docs/architecture.md)
-- [Setup & Troubleshooting](docs/setup-and-troubleshooting.md)
+## Want to Learn More?
+- [How Adam Works](docs/architecture.md)
+- [Setup & Common Fixes](docs/setup-and-troubleshooting.md)
