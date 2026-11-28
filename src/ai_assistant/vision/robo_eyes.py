@@ -71,7 +71,9 @@ class RoboEyes:
         self._idle_gx = 0.0
         self._idle_gy = 0.0
         self._bg_u8 = self._build_vignette_bg()
-        self._eye_col_f32 = np.array(self.eye_color, dtype=np.float32)
+        self._canvas = self._bg_u8.copy()
+        self._prev_roi: tuple[int, int, int, int] | None = None
+        self._eye_col_u16 = np.array(self.eye_color, dtype=np.uint16)
 
     def _build_vignette_bg(self) -> np.ndarray:
         yy, xx = np.ogrid[: self.height, : self.width]
@@ -128,7 +130,13 @@ class RoboEyes:
         self._gy += (gy_goal - self._gy) * alpha
 
     def render(self, status_text: str = "") -> np.ndarray:
-        out = self._bg_u8.copy()
+        out = self._canvas
+        # Restore only previous dirty ROI + bottom status strip instead of copying full 1080p frame
+        if self._prev_roi is not None:
+            px0, py0, px1, py1 = self._prev_roi
+            out[py0:py1, px0:px1] = self._bg_u8[py0:py1, px0:px1]
+        sb_y = max(0, self.height - 60)
+        out[sb_y : self.height, :] = self._bg_u8[sb_y : self.height, :]
         now = time.monotonic()
 
         # Cute rounded squircle proportions
@@ -201,43 +209,47 @@ class RoboEyes:
                 )
                 cv2.fillPoly(mask, [pts_l, pts_r], 0, cv2.LINE_AA)
 
-            alpha = mask.astype(np.float32) * (1.0 / 255.0)
-            sw, sh = max(4, rw // 4), max(4, rh // 4)
+            sw, sh = max(4, rw // 6), max(4, rh // 6)
             glow_sm = cv2.GaussianBlur(
-                cv2.resize(alpha, (sw, sh), interpolation=cv2.INTER_AREA),
+                cv2.resize(mask, (sw, sh), interpolation=cv2.INTER_NEAREST),
                 (0, 0),
-                sigmaX=5.5,
+                sigmaX=4.0,
             )
-            glow = cv2.resize(glow_sm, (rw, rh), interpolation=cv2.INTER_LINEAR)
+            glow_u16 = cv2.resize(glow_sm, (rw, rh), interpolation=cv2.INTER_LINEAR).astype(
+                np.uint16
+            )
 
-            vgrad = np.linspace(1.12, 0.86, rh, dtype=np.float32)[:, None]
-            roi = out[y0:y1, x0:x1].astype(np.float32)
-            roi += glow[:, :, None] * (self._eye_col_f32 * 0.40)
-            eye_rgb = vgrad[:, :, None] * self._eye_col_f32[None, None, :]
-            roi = roi * (1.0 - alpha[:, :, None]) + eye_rgb * alpha[:, :, None]
+            # Fast uint16 integer blending (no float32 allocations or np.clip)
+            alpha_u16 = mask.astype(np.uint16)[:, :, None]
+            inv_u16 = 255 - alpha_u16
+            roi_u16 = out[y0:y1, x0:x1].astype(np.uint16)
+            roi_u16 += (glow_u16[:, :, None] * self._eye_col_u16) >> 9
+            np.minimum(roi_u16, 255, out=roi_u16)
+
+            blended = ((roi_u16 * inv_u16 + self._eye_col_u16 * alpha_u16) >> 8).astype(np.uint8)
 
             # Subtle rosy cheek blush in happy mode
             if self.mood == "happy" and self._openness > 0.4:
                 blush_r = (max(14, int(base_w * 0.16)), max(8, int(base_h * 0.08)))
                 cv2.ellipse(
-                    roi,
+                    blended,
                     (rlx + int(base_w * 0.15), rly + left_h + 14),
                     blush_r,
                     0,
                     0,
                     360,
-                    (130.0, 110.0, 235.0),
+                    (130, 110, 235),
                     -1,
                     cv2.LINE_AA,
                 )
                 cv2.ellipse(
-                    roi,
+                    blended,
                     (rrx + int(base_w * 0.85), rry + right_h + 14),
                     blush_r,
                     0,
                     0,
                     360,
-                    (130.0, 110.0, 235.0),
+                    (130, 110, 235),
                     -1,
                     cv2.LINE_AA,
                 )
@@ -251,9 +263,9 @@ class RoboEyes:
                 for ex, ey, eh in ((rlx, rly, left_h), (rrx, rry, right_h)):
                     hx = ex + int(base_w * 0.28) + gx_off
                     hy = ey + int(eh * 0.25) + gy_off
-                    cv2.circle(roi, (hx, hy), r_big, (255, 255, 255), -1, cv2.LINE_AA)
+                    cv2.circle(blended, (hx, hy), r_big, (255, 255, 255), -1, cv2.LINE_AA)
                     cv2.circle(
-                        roi,
+                        blended,
                         (hx + r_big * 2, hy + r_big * 2),
                         r_tiny,
                         (240, 252, 255),
@@ -261,16 +273,20 @@ class RoboEyes:
                         cv2.LINE_AA,
                     )
 
-            out[y0:y1, x0:x1] = np.clip(roi, 0, 255).astype(np.uint8)
+            out[y0:y1, x0:x1] = blended
+            self._prev_roi = (x0, y0, x1, y1)
 
         if self.mood == "thinking":
+            dy = cy + base_h // 2 + 52
             for i in range(3):
                 phase = (math.sin(now * 6.5 - i * 0.9) + 1.0) * 0.5
                 dot_r = int(5 + phase * 6)
                 dx = self.width // 2 + (i - 1) * 34
-                dy = cy + base_h // 2 + 52
                 col = tuple(int(c * (0.45 + 0.55 * phase)) for c in self.eye_color)
                 cv2.circle(out, (dx, dy), dot_r, col, -1, cv2.LINE_AA)
+            if self._prev_roi is not None:
+                px0, py0, px1, py1 = self._prev_roi
+                self._prev_roi = (px0, py0, px1, max(py1, min(self.height, dy + 16)))
 
         if status_text:
             (tw, _), _ = cv2.getTextSize(status_text, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 1)
