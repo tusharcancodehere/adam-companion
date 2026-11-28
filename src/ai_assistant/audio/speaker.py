@@ -1,5 +1,6 @@
 """Human-like neural TTS speaker (kokoro-onnx primary, edge-tts fallback)."""
 
+import asyncio
 import io
 import re
 import threading
@@ -68,15 +69,25 @@ class SpeechSpeaker:
         self._mute_event.set()
         try:
             if self._kokoro is not None:
-                samples, sample_rate = self._kokoro.create(
-                    clean, voice=self._kokoro_voice, speed=1.03, lang="en-us"
+                samples, sample_rate = await asyncio.to_thread(
+                    self._kokoro.create,
+                    clean,
+                    voice=self._kokoro_voice,
+                    speed=1.03,
+                    lang="en-us",
                 )
-                sd.play(np.asarray(samples, dtype=np.float32), sample_rate)
-                sd.wait()
+                await asyncio.to_thread(
+                    self._play_blocking, np.asarray(samples, dtype=np.float32), sample_rate
+                )
             else:
                 await self._speak_edge(clean)
         finally:
             self._mute_event.clear()
+
+    @staticmethod
+    def _play_blocking(samples: np.ndarray, sample_rate: int) -> None:
+        sd.play(samples, sample_rate)
+        sd.wait()
 
     async def _speak_edge(self, text: str) -> None:
         communicate = edge_tts.Communicate(text, self._edge_voice, rate="+4%")
@@ -88,8 +99,7 @@ class SpeechSpeaker:
         if not audio_bytes:
             return
         samples, sample_rate = sf.read(io.BytesIO(bytes(audio_bytes)), dtype="float32")
-        sd.play(samples, sample_rate)
-        sd.wait()
+        await asyncio.to_thread(self._play_blocking, samples, sample_rate)
 
 
 if __name__ == "__main__":

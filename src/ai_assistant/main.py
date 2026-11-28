@@ -2,17 +2,24 @@
 import argparse
 import asyncio
 import contextlib
+import sys
 import threading
 import warnings
+from pathlib import Path
 
-import cv2
+# Allow running `python src/ai_assistant/main.py` directly without `-m`
+_SRC_DIR = str(Path(__file__).resolve().parents[1])
+if _SRC_DIR not in sys.path:
+    sys.path.insert(0, _SRC_DIR)
 
-from ai_assistant.audio import SentenceStreamSplitter, SpeechListener, SpeechSpeaker
-from ai_assistant.config import Settings
-from ai_assistant.db import Repository, open_db
-from ai_assistant.device import resolve_hardware
-from ai_assistant.llm import GenAIRouter, build_system_prompt, format_contents
-from ai_assistant.vision import (
+import cv2  # noqa: E402
+
+from ai_assistant.audio import SentenceStreamSplitter, SpeechListener, SpeechSpeaker  # noqa: E402
+from ai_assistant.config import Settings  # noqa: E402
+from ai_assistant.db import Repository, open_db  # noqa: E402
+from ai_assistant.device import resolve_hardware  # noqa: E402
+from ai_assistant.llm import GenAIRouter, build_system_prompt, format_contents  # noqa: E402
+from ai_assistant.vision import (  # noqa: E402
     CameraStream,
     FaceMatcher,
     FaceRecognizer,
@@ -20,7 +27,7 @@ from ai_assistant.vision import (
     RoboEyes,
     draw_confidence_hud,
 )
-from ai_assistant.vision.enroll import enroll_user
+from ai_assistant.vision.enroll import enroll_user  # noqa: E402
 
 # Suppress noisy upstream deprecation warnings from torch.jit and insightface/skimage
 warnings.filterwarnings("ignore", category=FutureWarning)
@@ -175,24 +182,25 @@ async def run_assistant(settings: Settings) -> None:
             full_reply: list[str] = []
             meta: dict = {}
 
-            async for chunk in router.stream_response(
-                format_contents(history, user_text),
-                build_system_prompt(active_name, settings.assistant_name),
-                telemetry_out=meta,
-            ):
-                full_reply.append(chunk)
-                for sentence in splitter.feed(chunk):
+            try:
+                async for chunk in router.stream_response(
+                    format_contents(history, user_text),
+                    build_system_prompt(active_name, settings.assistant_name),
+                    telemetry_out=meta,
+                ):
+                    full_reply.append(chunk)
+                    for sentence in splitter.feed(chunk):
+                        ai_state = "speaking"
+                        print(f"[{settings.assistant_name}]: {sentence}")
+                        await speaker.speak(sentence)
+
+                tail = splitter.flush()
+                if tail:
                     ai_state = "speaking"
-                    print(f"[{settings.assistant_name}]: {sentence}")
-                    await speaker.speak(sentence)
-
-            tail = splitter.flush()
-            if tail:
-                ai_state = "speaking"
-                print(f"[{settings.assistant_name}]: {tail}")
-                await speaker.speak(tail)
-
-            ai_state = "listening"
+                    print(f"[{settings.assistant_name}]: {tail}")
+                    await speaker.speak(tail)
+            finally:
+                ai_state = "listening"
             telemetry = meta.get("telemetry")
             await repo.save_message(
                 session_id=session_id,
