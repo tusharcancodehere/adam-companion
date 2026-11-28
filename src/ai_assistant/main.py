@@ -1,9 +1,9 @@
-"""CLI entrypoint and live async orchestrator for vision, voice, LLM, and SQLite."""
-
+# Application entrypoint for Adam: full-screen RoboEyes + 720p30fps face lock + voice loop
 import argparse
 import asyncio
 import contextlib
 import threading
+import warnings
 
 import cv2
 
@@ -17,18 +17,20 @@ from ai_assistant.vision import (
     FaceMatcher,
     FaceRecognizer,
     RecognitionResult,
+    RoboEyes,
     draw_confidence_hud,
 )
 from ai_assistant.vision.enroll import enroll_user
 
+# Suppress noisy upstream deprecation warnings from torch.jit and insightface/skimage
+warnings.filterwarnings("ignore", category=FutureWarning)
+
 
 async def run_assistant(settings: Settings) -> None:
-    """Run the 720p30fps recognition HUD alongside the async voice-to-Gemini loop."""
     hardware = resolve_hardware(settings.device_preference)
     print(
-        f"Hardware resolved: device={hardware.device}, "
-        f"whisper_compute={hardware.whisper_compute_type}, "
-        f"onnx_providers={hardware.onnx_providers}"
+        f"{settings.assistant_name} starting on {hardware.device} "
+        f"(whisper={hardware.whisper_compute_type}, onnx={hardware.onnx_providers})"
     )
 
     conn = await open_db(settings.db_path)
@@ -36,7 +38,6 @@ async def run_assistant(settings: Settings) -> None:
     await repo.init_schema()
     session_id = await repo.start_session()
     enrolled = await repo.load_all_embeddings()
-    print(f"Loaded {len(enrolled)} enrolled face embeddings from {settings.db_path}.")
 
     matcher = FaceMatcher(
         enrolled=enrolled,
@@ -52,11 +53,10 @@ async def run_assistant(settings: Settings) -> None:
         height=settings.camera_height,
         fps=settings.camera_fps,
     )
-
-    router = GenAIRouter(
-        api_keys=settings.api_keys_list,
-        model_chain=settings.model_chain_list,
+    eyes = RoboEyes(
+        width=settings.camera_width, height=settings.camera_height, eye_color=settings.eye_color_bgr
     )
+    router = GenAIRouter(api_keys=settings.api_keys_list, model_chain=settings.model_chain_list)
 
     loop = asyncio.get_running_loop()
     utterance_queue: asyncio.Queue[str] = asyncio.Queue()
@@ -79,50 +79,84 @@ async def run_assistant(settings: Settings) -> None:
     latest_recognition = RecognitionResult(
         status="no_face", user_id=None, name="NO FACE", confidence=0.0
     )
+    ai_state = "listening"  # listening | thinking | speaking
+
+    win_name = settings.assistant_name
+    cv2.namedWindow(win_name, cv2.WINDOW_NORMAL)
+    if settings.fullscreen_ui:
+        cv2.setWindowProperty(win_name, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
 
     async def vision_loop() -> None:
         nonlocal latest_recognition
-        last_logged_status = None
-        last_logged_uid = None
+        last_logged_status, last_logged_uid = None, None
         frame_idx = 0
+        show_pip = False
 
         while not stop_event.is_set():
             frame, fps = cam.read()
-            if frame is None:
-                await asyncio.sleep(0.01)
-                continue
-
-            # Run recognition every 2nd frame to keep 720p30fps HUD silky smooth on CPU/GPU.
-            if frame_idx % 2 == 0:
+            if frame is not None and frame_idx % 2 == 0:
                 latest_recognition = await asyncio.to_thread(recognizer.process_frame, frame)
                 if (
                     latest_recognition.status != last_logged_status
                     or latest_recognition.user_id != last_logged_uid
                 ):
-                    last_logged_status = latest_recognition.status
-                    last_logged_uid = latest_recognition.user_id
+                    last_logged_status, last_logged_uid = (
+                        latest_recognition.status,
+                        latest_recognition.user_id,
+                    )
                     await repo.log_recognition_event(
-                        session_id=session_id,
-                        user_id=latest_recognition.user_id,
-                        confidence=latest_recognition.confidence,
-                        status=latest_recognition.status,
+                        session_id,
+                        latest_recognition.user_id,
+                        latest_recognition.confidence,
+                        latest_recognition.status,
                     )
             frame_idx += 1
 
-            hud_frame = draw_confidence_hud(
-                frame=frame,
-                result=latest_recognition,
-                fps=fps,
-                device_label=hardware.device,
-                model_label=router.active_model,
+            # Update RoboEyes gaze from primary tracked face (mirrored on X)
+            is_idle = latest_recognition.bbox is None
+            if latest_recognition.bbox is not None:
+                x1, y1, x2, y2 = latest_recognition.bbox
+                nx = -(((x1 + x2) * 0.5 / settings.camera_width) * 2.0 - 1.0)
+                ny = ((y1 + y2) * 0.5 / settings.camera_height) * 2.0 - 1.0
+                eyes.set_gaze(nx, ny)
+
+            # Map AI state to RoboEyes mood
+            if ai_state == "thinking":
+                eyes.set_mood("thinking")
+            elif ai_state == "speaking":
+                eyes.set_mood("happy")
+            elif latest_recognition.status == "locked":
+                eyes.set_mood("curious")
+            else:
+                eyes.set_mood("default")
+
+            eyes.step(dt=1 / 30, idle=is_idle)
+            status_line = (
+                f"{settings.assistant_name.upper()}  |  {latest_recognition.name} "
+                f"({latest_recognition.confidence:.0f}%)  |  {ai_state.upper()}  "
+                "|  [C] PiP  [Q] Quit"
             )
-            cv2.imshow("AI Assistant (720p30fps) - Press Q to quit", hud_frame)
-            if cv2.waitKey(1) & 0xFF == ord("q"):
+            display = eyes.render(status_line)
+
+            # Optional corner PiP camera + confidence meter HUD toggled via 'c'
+            if show_pip and frame is not None:
+                hud = draw_confidence_hud(
+                    frame, latest_recognition, fps, hardware.device, router.active_model
+                )
+                pip = cv2.resize(hud, (320, 180))
+                display[16:196, settings.camera_width - 336 : settings.camera_width - 16] = pip
+
+            cv2.imshow(win_name, display)
+            key = cv2.waitKey(1) & 0xFF
+            if key in (ord("q"), 27):
                 stop_event.set()
                 break
-            await asyncio.sleep(0.005)
+            if key == ord("c"):
+                show_pip = not show_pip
+            await asyncio.sleep(0.015)
 
     async def voice_loop() -> None:
+        nonlocal ai_state
         while not stop_event.is_set():
             try:
                 user_text = await asyncio.wait_for(utterance_queue.get(), timeout=0.25)
@@ -136,24 +170,29 @@ async def run_assistant(settings: Settings) -> None:
             history = await repo.get_recent_messages(session_id, limit=12)
             await repo.save_message(session_id, "user", user_text, user_id=active_uid)
 
-            contents = format_contents(history, user_text)
-            sys_prompt = build_system_prompt(active_name)
-
+            ai_state = "thinking"
             splitter = SentenceStreamSplitter()
             full_reply: list[str] = []
             meta: dict = {}
 
-            async for chunk in router.stream_response(contents, sys_prompt, telemetry_out=meta):
+            async for chunk in router.stream_response(
+                format_contents(history, user_text),
+                build_system_prompt(active_name, settings.assistant_name),
+                telemetry_out=meta,
+            ):
                 full_reply.append(chunk)
                 for sentence in splitter.feed(chunk):
-                    print(f"[AI]: {sentence}")
+                    ai_state = "speaking"
+                    print(f"[{settings.assistant_name}]: {sentence}")
                     await speaker.speak(sentence)
 
             tail = splitter.flush()
             if tail:
-                print(f"[AI]: {tail}")
+                ai_state = "speaking"
+                print(f"[{settings.assistant_name}]: {tail}")
                 await speaker.speak(tail)
 
+            ai_state = "listening"
             telemetry = meta.get("telemetry")
             await repo.save_message(
                 session_id=session_id,
@@ -179,11 +218,11 @@ async def run_assistant(settings: Settings) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Create the CLI argument parser."""
-    parser = argparse.ArgumentParser(prog="ai_assistant", description="Local Face + Voice AI")
-    sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("run", help="Start the live 720p30fps assistant")
-
+    parser = argparse.ArgumentParser(
+        prog="ai_assistant", description="Adam: Full-Screen RoboEyes + Face + Voice AI"
+    )
+    sub = parser.add_subparsers(dest="command")
+    sub.add_parser("run", help="Start full-screen Adam RoboEyes assistant (default)")
     enroll_cmd = sub.add_parser("enroll", help="Enroll a human face into SQLite")
     enroll_cmd.add_argument("--name", required=True, help="Person's display name")
     enroll_cmd.add_argument("--samples", type=int, default=10, help="Frames to capture")
@@ -191,20 +230,27 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> None:
-    """CLI entrypoint."""
     args = build_parser().parse_args(argv)
     settings = Settings()
-
     if args.command == "enroll":
-        hardware = resolve_hardware(settings.device_preference)
-        asyncio.run(enroll_user(args.name, settings, hardware, samples=args.samples))
-    elif args.command == "run":
+        asyncio.run(
+            enroll_user(
+                args.name,
+                settings,
+                resolve_hardware(settings.device_preference),
+                samples=args.samples,
+            )
+        )
+    else:
         with contextlib.suppress(KeyboardInterrupt):
             asyncio.run(run_assistant(settings))
 
 
 if __name__ == "__main__":
-    parser = build_parser()
-    parsed = parser.parse_args(["run"])
-    assert parsed.command == "run"
-    print("main.py self-test passed (CLI parser verified).")
+    import sys
+
+    if "--self-test" in sys.argv:
+        assert build_parser().parse_args([]).command is None
+        print("main.py self-test passed.")
+    else:
+        main()

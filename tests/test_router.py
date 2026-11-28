@@ -54,9 +54,7 @@ async def test_router_rotates_key_on_quota() -> None:
         client_factory=lambda k: _make_client(k, behavior),
     )
     meta: dict[str, Any] = {}
-    out = "".join(
-        [c async for c in router.stream_response([], "sys", telemetry_out=meta)]
-    )
+    out = "".join([c async for c in router.stream_response([], "sys", telemetry_out=meta)])
     assert out == "Hello from k2!"
     assert meta["telemetry"].key_slot == 1
     assert meta["telemetry"].model_used == "m1"
@@ -74,9 +72,7 @@ async def test_router_cascades_to_backup_model() -> None:
         client_factory=lambda k: _make_client(k, behavior),
     )
     meta: dict[str, Any] = {}
-    out = "".join(
-        [c async for c in router.stream_response([], "sys", telemetry_out=meta)]
-    )
+    out = "".join([c async for c in router.stream_response([], "sys", telemetry_out=meta)])
     assert out == "Fallback model reply"
     assert meta["telemetry"].model_used == "m2"
     assert meta["telemetry"].fallback_count == 1

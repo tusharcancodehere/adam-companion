@@ -66,9 +66,7 @@ class Repository:
     async def get_or_create_user(self, name: str) -> int:
         """Return existing user ID or create a new user record."""
         clean_name = name.strip()
-        async with self._conn.execute(
-            "SELECT id FROM users WHERE name = ?", (clean_name,)
-        ) as cur:
+        async with self._conn.execute("SELECT id FROM users WHERE name = ?", (clean_name,)) as cur:
             row = await cur.fetchone()
             if row is not None:
                 return int(row["id"])
@@ -160,9 +158,7 @@ class Repository:
         )
         await self._conn.commit()
 
-    async def get_recent_messages(
-        self, session_id: int, limit: int = 12
-    ) -> list[dict[str, str]]:
+    async def get_recent_messages(self, session_id: int, limit: int = 12) -> list[dict[str, str]]:
         """Return the most recent messages for a session in chronological order."""
         query = """
             SELECT role, content

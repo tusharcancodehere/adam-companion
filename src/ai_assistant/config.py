@@ -1,19 +1,21 @@
-"""Application configuration loaded from environment variables and .env."""
-
+# Application configuration loaded from environment variables and .env
+import os
 from pathlib import Path
 from typing import Literal
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+# Silence noisy Windows symlink warnings from huggingface_hub
+os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+
 
 class Settings(BaseSettings):
-    """Centralized runtime settings with sensible defaults for local execution."""
+    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
-    model_config = SettingsConfigDict(
-        env_file=".env",
-        env_file_encoding="utf-8",
-        extra="ignore",
-    )
+    # Identity & UI
+    assistant_name: str = "Adam"
+    fullscreen_ui: bool = True
+    eye_color_hex: str = "#38E8FF"
 
     # Gemini API keys and fallback model chain (comma-separated in .env)
     gemini_api_keys: str = ""
@@ -28,7 +30,7 @@ class Settings(BaseSettings):
     camera_height: int = 720
     camera_fps: int = 30
 
-    # Face recognition thresholds & smoothing
+    # Face recognition thresholds & hysteresis
     face_similarity_threshold: float = 0.55
     face_margin_threshold: float = 0.08
     face_lock_frames: int = 5
@@ -40,25 +42,29 @@ class Settings(BaseSettings):
     tts_voice: str = "am_michael"
     edge_tts_voice: str = "en-US-AndrewMultilingualNeural"
 
-    # SQLite database location
+    # SQLite database path
     db_path: Path = Path("data/assistant.db")
 
     @property
     def api_keys_list(self) -> list[str]:
-        """Return non-empty Gemini API keys in priority order."""
         return [k.strip() for k in self.gemini_api_keys.split(",") if k.strip()]
 
     @property
     def model_chain_list(self) -> list[str]:
-        """Return ordered Gemini model names for automatic fallback."""
         return [m.strip() for m in self.gemini_model_chain.split(",") if m.strip()]
+
+    @property
+    def eye_color_bgr(self) -> tuple[int, int, int]:
+        # Convert #RRGGBB hex string to OpenCV BGR tuple
+        h = self.eye_color_hex.lstrip("#")
+        if len(h) != 6:
+            return (255, 232, 56)
+        r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+        return (b, g, r)
 
 
 if __name__ == "__main__":
     cfg = Settings()
-    print("Loaded Settings:")
-    print(f"  device_preference={cfg.device_preference}")
-    print(f"  camera={cfg.camera_width}x{cfg.camera_height}@{cfg.camera_fps}fps")
-    print(f"  model_chain={cfg.model_chain_list}")
-    print(f"  api_keys_configured={len(cfg.api_keys_list)}")
-    print(f"  db_path={cfg.db_path}")
+    print(
+        f"config.py self-test: name={cfg.assistant_name}, eye_bgr={cfg.eye_color_bgr}, cam={cfg.camera_width}x{cfg.camera_height}@{cfg.camera_fps}"
+    )

@@ -1,27 +1,25 @@
-"""Prompt helpers tuned for natural, confident, spoken-word TTS output."""
+# Spoken-word prompt helpers for Adam
 
 
-def build_system_prompt(recognized_name: str | None = None) -> str:
-    """Build a concise system prompt that produces engaging, human-like spoken replies."""
+def build_system_prompt(recognized_name: str | None = None, assistant_name: str = "Adam") -> str:
+    # Tailor context to the person Adam is currently locked onto
     who = (
-        f"You are currently speaking with {recognized_name}, who is recognized on camera."
+        f"You are currently looking at and speaking with {recognized_name}."
         if recognized_name
-        else "You are speaking with someone whose face is not currently enrolled or locked."
+        else "You are speaking with someone whose face is not enrolled yet."
     )
     return (
-        "You are a sharp, warm, confident AI assistant having a live voice conversation. "
-        f"{who} "
+        f"Your name is {assistant_name}. You are a sharp, warm, confident AI companion "
+        f"having a live voice conversation. {who} "
         "Respond in natural, engaging spoken English with contractions and clear pacing. "
-        "Keep answers concise (usually 1 to 3 sentences unless asked for detail). "
+        "Keep replies concise (1 to 3 sentences unless asked for detail). "
         "Never use markdown formatting, bullet points, asterisks, or emojis because your "
-        "words are read aloud directly by a text-to-speech voice."
+        "words are read aloud by TTS."
     )
 
 
-def format_contents(
-    history: list[dict[str, str]], user_text: str
-) -> list[dict[str, object]]:
-    """Convert SQLite message history + new user turn into Gemini contents format."""
+def format_contents(history: list[dict[str, str]], user_text: str) -> list[dict[str, object]]:
+    # Convert SQLite message history + new user turn into Gemini contents format
     contents: list[dict[str, object]] = []
     for msg in history:
         role = "model" if msg["role"] == "assistant" else "user"
@@ -31,8 +29,8 @@ def format_contents(
 
 
 if __name__ == "__main__":
-    prompt = build_system_prompt("Tushar")
-    assert "Tushar" in prompt
+    prompt = build_system_prompt("Tushar", "Adam")
+    assert "Adam" in prompt and "Tushar" in prompt
     turns = format_contents(
         [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hey!"}],
         "How are you?",

@@ -1,8 +1,9 @@
-"""Unit tests for deterministic face matching, margin rejection, and hysteresis."""
+# Unit tests for deterministic face matching, first-seen lock, margin rejection, and hysteresis
+from types import SimpleNamespace
 
 import numpy as np
 
-from ai_assistant.vision.recognizer import FaceMatcher
+from ai_assistant.vision.recognizer import FaceMatcher, select_primary_face
 
 
 def _unit_vec(seed: int) -> np.ndarray:
@@ -47,3 +48,16 @@ def test_matcher_rejects_ambiguous_margin() -> None:
     res = matcher.step(v1)
     assert res.status == "unknown"
     assert res.user_id is None
+
+
+def test_select_primary_face_keeps_first_seen_target() -> None:
+    # First-seen small face at (100, 100), second larger face at (500, 300)
+    first = SimpleNamespace(bbox=(80, 80, 120, 120))
+    second_huge = SimpleNamespace(bbox=(400, 200, 600, 400))
+
+    initial = select_primary_face([first], None)
+    assert initial is first
+
+    # Even when a much larger face enters far away, stay locked on first-seen center (100, 100)
+    tracked = select_primary_face([second_huge, first], (100.0, 100.0))
+    assert tracked is first
