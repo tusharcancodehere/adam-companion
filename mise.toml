@@ -1,0 +1,18 @@
+[tools]
+python = "3.12"
+
+[tasks.dev]
+description = "Run the live AI assistant"
+run = "uv run python -m ai_assistant run"
+
+[tasks.enroll]
+description = "Enroll a human face into SQLite"
+run = "uv run python -m ai_assistant enroll"
+
+[tasks.test]
+description = "Run unit tests"
+run = "uv run pytest -v"
+
+[tasks.lint]
+description = "Run ruff linter and formatter check"
+run = "uv run ruff check ."
