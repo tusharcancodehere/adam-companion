@@ -19,7 +19,10 @@ class Settings(BaseSettings):
 
     # Gemini API keys and fallback model chain (comma-separated in .env)
     gemini_api_keys: str = ""
-    gemini_model_chain: str = "gemini-2.5-flash,gemini-2.5-flash-lite"
+    gemini_model_chain: str = (
+        "gemini-3.8-flash,gemini-3.6-flash,gemini-4-hydrogen,"
+        "gemini-3.5-flash-lite,gemini-2.5-flash-lite,gemini-2.5-flash"
+    )
 
     # Hardware preference: auto picks CUDA if available and falls back to CPU
     device_preference: Literal["auto", "cuda", "cpu"] = "auto"
