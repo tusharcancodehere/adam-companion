@@ -66,5 +66,6 @@ class Settings(BaseSettings):
 if __name__ == "__main__":
     cfg = Settings()
     print(
-        f"config.py self-test: name={cfg.assistant_name}, eye_bgr={cfg.eye_color_bgr}, cam={cfg.camera_width}x{cfg.camera_height}@{cfg.camera_fps}"
+        f"config.py self-test: name={cfg.assistant_name}, "
+        f"eye_bgr={cfg.eye_color_bgr}, cam={cfg.camera_width}x{cfg.camera_height}@{cfg.camera_fps}"
     )
