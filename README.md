@@ -3,11 +3,12 @@
 Meet **Adam**. When you start the app, Adam opens full-screen with a pair of animated eyes that look at you, follow you as you move, listen when you speak, and answer out loud in a natural human voice.
 
 ## What Adam Does
-- **Looks at you:** Uses your webcam (`720p @ 30fps`) to recognize your face locally and locks onto the first person he sees—so someone walking behind you won't steal his attention.
-- **Shows when he's thinking:** While fetching an answer, Adam's eyes glance up with a gentle thinking animation so you always know he heard you.
-- **Listens & speaks naturally:** Listens locally on your machine (`faster-whisper`) and replies out loud (`kokoro-onnx`) without sending your raw mic audio or camera feed to the cloud.
-- **Stays online:** Rotates through your Gemini API keys and backup models automatically if one hits a rate limit.
-- **Remembers the conversation:** Saves your face profile and chat history in a simple local database (`SQLite`).
+- **Looks at you:** Uses your webcam (`720p @ 30fps`) to recognize your face locally on CUDA (`InsightFace`) and locks onto the first person he sees—so someone walking behind you won't steal his attention.
+- **Expressive native-Hz eyes:** Renders full-screen `RoboEyes` at your monitor's refresh rate (`>= 60 Hz`), glancing up while thinking, animating audio bars when speaking, and reacting to recognition and timers.
+- **Listens & speaks naturally:** Listens locally on CUDA (`faster-whisper` with pre-roll Silero VAD) and streams replies sentence-by-sentence (`kokoro-onnx` locally, or `edge-tts` cloud fallback if local voice files aren't present).
+- **Jarvis tools & configurable OS actions:** Checks the local date/time, PC CPU/RAM/GPU/battery status, quick web facts, countdown timers, and opens allowlisted apps or URLs—controlled directly from `src/ai_assistant/config.py`.
+- **Stays online:** Rotates through your Gemini API keys and backup models with per-`(model, key)` cooldown isolation if one hits a rate limit.
+- **Remembers the conversation:** Saves your face profile and session chat history locally in `SQLite` (`data/assistant.db`).
 
 ## Get Started in 4 Steps
 
@@ -29,22 +30,23 @@ Meet **Adam**. When you start the app, Adam opens full-screen with a pair of ani
    uv run python src/ai_assistant/main.py
    ```
    - Press **`C`** anytime to peek at the camera view & recognition confidence in the corner.
-   - Press **`Q`** or **`Esc`** to close.
+   - Press **`Q`** / **`Esc`**, or say **"ok bye"** / **"bye adam"** to close.
 
 ## Where Everything Lives
 ```text
 project-ai/
-├── docs/                   # Simple guides on how Adam works & troubleshooting
+├── docs/                   # Architecture & setup/troubleshooting guides
 ├── models/                 # Local voice files for Kokoro TTS
 ├── src/ai_assistant/
-│   ├── audio/              # Mic listening & voice speaking
+│   ├── audio/              # Mic listening (Silero VAD + Whisper) & streaming TTS
 │   ├── db/                 # Local SQLite memory
-│   ├── llm/                # Gemini connection & backup switching
-│   ├── vision/             # Webcam, face matching & RoboEyes screen
-│   ├── config.py           # Settings loaded from .env
-│   ├── device.py           # Picks GPU (CUDA) if ready, or CPU safely
-│   └── main.py             # Starts everything together
-└── tests/                  # Automated checks
+│   ├── llm/                # Gemini router (tool calling + key/model failover) & prompts
+│   ├── tools/              # Jarvis real-time tools (time, system, web, timers, OS actions)
+│   ├── vision/             # Webcam, InsightFace matching & RoboEyes renderer
+│   ├── config.py           # Settings & editable OS-action allowlist (loaded from .env)
+│   ├── device.py           # Picks GPU (CUDA 12) if ready, or falls back to CPU safely
+│   └── main.py             # Starts all async loops together
+└── tests/                  # Automated pytest suite
 ```
 
 ## Want to Learn More?
