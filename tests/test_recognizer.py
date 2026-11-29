@@ -61,3 +61,26 @@ def test_select_primary_face_keeps_first_seen_target() -> None:
     # Even when a much larger face enters far away, stay locked on first-seen center (100, 100)
     tracked = select_primary_face([second_huge, first], (100.0, 100.0))
     assert tracked is first
+
+
+def test_matcher_unlocks_stranger_and_ignores_single_missed_frame() -> None:
+    alice = _unit_vec(11)
+    stranger = -alice
+    matcher = FaceMatcher(enrolled=[(1, "Alice", alice)], lock_frames=3, unlock_frames=3)
+
+    for _ in range(3):
+        res = matcher.step(alice)
+    assert res.status == "locked"
+
+    # Single missed frame followed by Alice must stay locked (no re-verifying/wink jitter)
+    assert matcher.step(None).status == "locked"
+    after_jitter = matcher.step(alice)
+    assert after_jitter.status == "locked"
+    assert after_jitter.user_id == 1
+
+    # Consecutive stranger frames unlock after unlock_frames
+    assert matcher.step(stranger).status == "locked"
+    assert matcher.step(stranger).status == "locked"
+    unlocked = matcher.step(stranger)
+    assert unlocked.status == "unknown"
+    assert unlocked.user_id is None

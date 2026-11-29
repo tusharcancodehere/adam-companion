@@ -56,22 +56,31 @@ class CameraStream:
     def _capture_loop(self) -> None:
         frame_count = 0
         window_start = time.perf_counter()
+        cap = self._cap
 
-        while self._running and self._cap is not None:
-            ok, frame = self._cap.read()
-            if not ok:
-                time.sleep(0.01)
-                continue
+        try:
+            while self._running and cap is not None:
+                ok, frame = cap.read()
+                if not ok:
+                    time.sleep(0.01)
+                    continue
 
+                if self._running:
+                    with self._lock:
+                        self._latest_frame = frame
+
+                frame_count += 1
+                elapsed = time.perf_counter() - window_start
+                if elapsed >= 1.0:
+                    self._measured_fps = frame_count / elapsed
+                    frame_count = 0
+                    window_start = time.perf_counter()
+        finally:
+            if cap is not None:
+                cap.release()
             with self._lock:
-                self._latest_frame = frame
-
-            frame_count += 1
-            elapsed = time.perf_counter() - window_start
-            if elapsed >= 1.0:
-                self._measured_fps = frame_count / elapsed
-                frame_count = 0
-                window_start = time.perf_counter()
+                if self._cap is cap:
+                    self._cap = None
 
     def read(self) -> tuple[np.ndarray | None, float]:
         """Return a copy of the latest frame and measured FPS."""
@@ -84,10 +93,15 @@ class CameraStream:
         self._running = False
         if self._thread is not None:
             self._thread.join(timeout=2.0)
+            thread_alive = self._thread.is_alive()
             self._thread = None
-        if self._cap is not None:
-            self._cap.release()
-            self._cap = None
+            if thread_alive:
+                # Worker is still blocked in cap.read(); its finally block will release cap.
+                return
+        with self._lock:
+            if self._cap is not None:
+                self._cap.release()
+                self._cap = None
 
 
 if __name__ == "__main__":

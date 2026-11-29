@@ -6,7 +6,7 @@ description = "Run the live AI assistant"
 run = "uv run python -m ai_assistant run"
 
 [tasks.enroll]
-description = "Enroll a human face into SQLite"
+description = "Enroll a human face into SQLite (usage: mise run enroll -- --name Alice)"
 run = "uv run python -m ai_assistant enroll"
 
 [tasks.test]
@@ -15,4 +15,4 @@ run = "uv run pytest -v"
 
 [tasks.lint]
 description = "Run ruff linter and formatter check"
-run = "uv run ruff check ."
+run = "uv run ruff check . && uv run ruff format --check ."

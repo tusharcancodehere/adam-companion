@@ -7,10 +7,12 @@ from ai_assistant.vision.recognizer import (
     RecognitionResult,
     select_primary_face,
 )
-from ai_assistant.vision.robo_eyes import RoboEyes
+from ai_assistant.vision.robo_eyes import EyeAnimation, EyeMood, RoboEyes
 
 __all__ = [
     "CameraStream",
+    "EyeAnimation",
+    "EyeMood",
     "FaceMatcher",
     "FaceRecognizer",
     "RecognitionResult",

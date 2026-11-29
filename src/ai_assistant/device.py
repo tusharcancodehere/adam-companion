@@ -52,7 +52,17 @@ def _has_onnx_cuda() -> bool:
     try:
         import onnxruntime as ort
 
-        return "CUDAExecutionProvider" in ort.get_available_providers()
+        if "CUDAExecutionProvider" not in ort.get_available_providers():
+            return False
+        if sys.platform == "win32":
+            capi_dir = Path(ort.__file__).resolve().parent / "capi"
+            shared_dll = capi_dir / "onnxruntime_providers_shared.dll"
+            cuda_dll = capi_dir / "onnxruntime_providers_cuda.dll"
+            if shared_dll.is_file():
+                ctypes.WinDLL(str(shared_dll))
+            if cuda_dll.is_file():
+                ctypes.WinDLL(str(cuda_dll))
+        return True
     except Exception:
         return False
 

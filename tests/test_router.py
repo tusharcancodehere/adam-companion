@@ -2,7 +2,7 @@
 
 from typing import Any
 
-from ai_assistant.llm.router import GenAIRouter
+from ai_assistant.llm.router import GenAIRouter, _classify_error
 
 
 class _Err(Exception):
@@ -14,14 +14,6 @@ class _Err(Exception):
 class _Chunk:
     def __init__(self, text: str) -> None:
         self.text = text
-
-
-class _FakeModels:
-    def __init__(self, behavior: dict[tuple[str, str], str]) -> None:
-        self._behavior = behavior
-
-    async def generate_content_stream(self, model: str, **kwargs):
-        raise NotImplementedError
 
 
 def _make_client(key: str, behavior: dict[tuple[str, str], str]):
@@ -97,3 +89,20 @@ async def test_router_quota_cooldown_is_per_model() -> None:
     assert meta["telemetry"].model_used == "m2"
     # Both k1 and k2 failed on m1, so fallback_count == 2 before m2 succeeds with k1.
     assert meta["telemetry"].fallback_count == 2
+
+
+def test_classify_error_avoids_false_positives() -> None:
+    # "generateContent" and "temperature" contain "rate" as substring — must be 'transient'.
+    assert _classify_error(RuntimeError("Model not found for generateContent")) == "transient"
+    assert _classify_error(RuntimeError("Invalid temperature parameter")) == "transient"
+    assert _classify_error(RuntimeError("429 RESOURCE_EXHAUSTED: rate limit")) == "quota"
+    assert _classify_error(_Err(403, "Model access permission denied")) == "model_denied"
+    assert _classify_error(_Err(401, "API_KEY_INVALID")) == "auth"
+
+
+async def test_router_empty_keys_sets_telemetry() -> None:
+    router = GenAIRouter(api_keys=[], model_chain=["m1"])
+    meta: dict[str, Any] = {}
+    out = "".join([c async for c in router.stream_response([], "sys", telemetry_out=meta)])
+    assert "No Gemini API keys" in out
+    assert meta["telemetry"].model_used == "no-keys"

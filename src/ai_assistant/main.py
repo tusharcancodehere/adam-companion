@@ -17,7 +17,7 @@ if _SRC_DIR not in sys.path:
 
 import cv2  # noqa: E402
 
-from ai_assistant.audio import SpeechListener, SpeechSpeaker  # noqa: E402
+from ai_assistant.audio import SentenceStreamSplitter, SpeechListener, SpeechSpeaker  # noqa: E402
 from ai_assistant.config import Settings  # noqa: E402
 from ai_assistant.db import Repository, open_db  # noqa: E402
 from ai_assistant.device import resolve_hardware  # noqa: E402
@@ -158,227 +158,291 @@ async def run_assistant(settings: Settings) -> None:
         f"(display={disp_w}x{disp_h}@{target_hz}Hz, whisper={hardware.whisper_compute_type})"
     )
 
-    conn = await open_db(settings.db_path)
-    repo = Repository(conn)
-    await repo.init_schema()
-    session_id = await repo.start_session()
-    enrolled = await repo.load_all_embeddings()
+    conn = None
+    repo = None
+    session_id = None
+    cam = None
+    listener = None
+    window_created = False
+    tasks: list[asyncio.Task] = []
 
-    matcher = FaceMatcher(
-        enrolled=enrolled,
-        similarity_threshold=settings.face_similarity_threshold,
-        margin_threshold=settings.face_margin_threshold,
-        lock_frames=settings.face_lock_frames,
-        unlock_frames=settings.face_unlock_frames,
-    )
-    recognizer = FaceRecognizer(hardware=hardware, matcher=matcher)
-    cam = CameraStream(
-        index=settings.camera_index,
-        width=settings.camera_width,
-        height=settings.camera_height,
-        fps=settings.camera_fps,
-    )
-    eyes = RoboEyes(width=disp_w, height=disp_h, eye_color=settings.eye_color_bgr)
-    router = GenAIRouter(api_keys=settings.api_keys_list, model_chain=settings.model_chain_list)
+    try:
+        conn = await open_db(settings.db_path)
+        repo = Repository(conn)
+        await repo.init_schema()
+        session_id = await repo.start_session()
+        enrolled = await repo.load_all_embeddings()
 
-    loop = asyncio.get_running_loop()
-    utterance_queue: asyncio.Queue[str] = asyncio.Queue()
-    mute_event = threading.Event()
-    listener = SpeechListener(
-        model_name=settings.whisper_model,
-        hardware=hardware,
-        out_queue=utterance_queue,
-        loop=loop,
-        mute_event=mute_event,
-    )
-    speaker = SpeechSpeaker(
-        engine=settings.tts_engine,
-        kokoro_voice=settings.tts_voice,
-        edge_voice=settings.edge_tts_voice,
-        mute_event=mute_event,
-    )
+        matcher = FaceMatcher(
+            enrolled=enrolled,
+            similarity_threshold=settings.face_similarity_threshold,
+            margin_threshold=settings.face_margin_threshold,
+            lock_frames=settings.face_lock_frames,
+            unlock_frames=settings.face_unlock_frames,
+        )
+        recognizer = FaceRecognizer(hardware=hardware, matcher=matcher)
+        cam = CameraStream(
+            index=settings.camera_index,
+            width=settings.camera_width,
+            height=settings.camera_height,
+            fps=settings.camera_fps,
+        )
+        eyes = RoboEyes(width=disp_w, height=disp_h, eye_color=settings.eye_color_bgr)
+        router = GenAIRouter(api_keys=settings.api_keys_list, model_chain=settings.model_chain_list)
 
-    stop_event = asyncio.Event()
-    latest_recognition = RecognitionResult(
-        status="no_face", user_id=None, name="NO FACE", confidence=0.0
-    )
-    ai_state = "listening"  # listening | thinking | speaking
-    eye_tracker = _EyeTransitionState()
+        loop = asyncio.get_running_loop()
+        utterance_queue: asyncio.Queue[str] = asyncio.Queue()
+        mute_event = threading.Event()
+        listener = SpeechListener(
+            model_name=settings.whisper_model,
+            hardware=hardware,
+            out_queue=utterance_queue,
+            loop=loop,
+            mute_event=mute_event,
+        )
+        speaker = SpeechSpeaker(
+            engine=settings.tts_engine,
+            kokoro_voice=settings.tts_voice,
+            edge_voice=settings.edge_tts_voice,
+            mute_event=mute_event,
+            onnx_providers=hardware.onnx_providers,
+        )
 
-    win_name = settings.assistant_name
-    cv2.namedWindow(win_name, cv2.WINDOW_NORMAL)
-    if settings.fullscreen_ui:
-        cv2.setWindowProperty(win_name, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
+        stop_event = asyncio.Event()
+        latest_recognition = RecognitionResult(
+            status="no_face", user_id=None, name="NO FACE", confidence=0.0
+        )
+        frame_dims = (settings.camera_width, settings.camera_height)
+        ai_state = "listening"  # listening | thinking | speaking
+        eye_tracker = _EyeTransitionState()
 
-    async def recognition_loop() -> None:
-        # Run InsightFace independently in the background so eye rendering never stalls
-        nonlocal latest_recognition
-        last_logged_status, last_logged_uid = None, None
-        while not stop_event.is_set():
-            frame, _ = cam.read()
-            if frame is None:
-                await asyncio.sleep(0.02)
-                continue
-            latest_recognition = await asyncio.to_thread(recognizer.process_frame, frame)
-            if (
-                latest_recognition.status != last_logged_status
-                or latest_recognition.user_id != last_logged_uid
-            ):
-                last_logged_status, last_logged_uid = (
-                    latest_recognition.status,
-                    latest_recognition.user_id,
-                )
-                await repo.log_recognition_event(
-                    session_id,
-                    latest_recognition.user_id,
-                    latest_recognition.confidence,
-                    latest_recognition.status,
-                )
-            # ~6-7 Hz recognition leaves plenty of CPU headroom for 144Hz eyes & Kokoro TTS
-            await asyncio.sleep(0.15)
+        win_name = settings.assistant_name
+        cv2.namedWindow(win_name, cv2.WINDOW_NORMAL)
+        window_created = True
+        if settings.fullscreen_ui:
+            cv2.setWindowProperty(win_name, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
 
-    async def render_loop() -> None:
-        # Render RoboEyes at native monitor Hz (>= 60 Hz) using real elapsed dt
-        show_pip = False
-        frame_budget = 1.0 / target_hz
-        last_t = time.perf_counter()
-
-        while not stop_event.is_set():
-            now = time.perf_counter()
-            dt = max(0.001, now - last_t)
-            last_t = now
-
-            is_idle = latest_recognition.bbox is None
-            if latest_recognition.bbox is not None:
-                x1, y1, x2, y2 = latest_recognition.bbox
-                nx = -(((x1 + x2) * 0.5 / settings.camera_width) * 2.0 - 1.0)
-                ny = ((y1 + y2) * 0.5 / settings.camera_height) * 2.0 - 1.0
-                eyes.set_gaze(nx, ny)
-
-            mood, anim, is_speaking, is_listening = _resolve_eye_state(
-                ai_state, latest_recognition, now, eye_tracker
-            )
-            eyes.set_mood(mood)
-            eyes.set_speaking(is_speaking)
-            eyes.set_listening(is_listening)
-            if anim is not None:
-                eyes.play_animation(anim)
-
-            eyes.step(dt=dt, idle=is_idle)
-            status_line = (
-                f"{settings.assistant_name.upper()}  |  {latest_recognition.name} "
-                f"({latest_recognition.confidence:.0f}%)  |  {ai_state.upper()}  "
-                "|  [C] PiP  [Q] Quit"
-            )
-            display = eyes.render(status_line)
-
-            if show_pip and disp_w >= 352 and disp_h >= 212:
-                frame, fps = cam.read()
-                if frame is not None:
-                    hud = draw_confidence_hud(
-                        frame, latest_recognition, fps, hardware.device, router.active_model
+        async def recognition_loop() -> None:
+            # Run InsightFace independently in the background so eye rendering never stalls.
+            nonlocal latest_recognition, frame_dims
+            last_logged_status, last_logged_uid = None, None
+            while not stop_event.is_set():
+                frame, _ = cam.read()
+                if frame is None:
+                    await asyncio.sleep(0.02)
+                    continue
+                fh, fw = frame.shape[:2]
+                if fw > 0 and fh > 0:
+                    frame_dims = (fw, fh)
+                latest_recognition = await asyncio.to_thread(recognizer.process_frame, frame)
+                if (
+                    latest_recognition.status != last_logged_status
+                    or latest_recognition.user_id != last_logged_uid
+                ):
+                    last_logged_status, last_logged_uid = (
+                        latest_recognition.status,
+                        latest_recognition.user_id,
                     )
-                    pip = cv2.resize(hud, (320, 180))
-                    display[16:196, disp_w - 336 : disp_w - 16] = pip
+                    await repo.log_recognition_event(
+                        session_id,
+                        latest_recognition.user_id,
+                        latest_recognition.confidence,
+                        latest_recognition.status,
+                    )
+                await asyncio.sleep(0.15)
 
-            cv2.imshow(win_name, display)
-            key = cv2.waitKey(1) & 0xFF
-            if key in (ord("q"), ord("Q"), 27):
-                stop_event.set()
-                break
-            if key in (ord("c"), ord("C")):
-                show_pip = not show_pip
-            try:
-                if cv2.getWindowProperty(win_name, cv2.WND_PROP_VISIBLE) < 1:
+        async def render_loop() -> None:
+            # Render RoboEyes at native monitor Hz (>= 60 Hz) using real elapsed dt.
+            show_pip = False
+            frame_budget = 1.0 / target_hz
+            last_t = time.perf_counter()
+
+            while not stop_event.is_set():
+                now = time.perf_counter()
+                dt = max(0.001, now - last_t)
+                last_t = now
+
+                is_idle = latest_recognition.bbox is None
+                if latest_recognition.bbox is not None:
+                    x1, y1, x2, y2 = latest_recognition.bbox
+                    fw, fh = frame_dims
+                    nx = -(((x1 + x2) * 0.5 / fw) * 2.0 - 1.0)
+                    ny = ((y1 + y2) * 0.5 / fh) * 2.0 - 1.0
+                    eyes.set_gaze(nx, ny)
+
+                mood, anim, is_speaking, is_listening = _resolve_eye_state(
+                    ai_state, latest_recognition, now, eye_tracker
+                )
+                eyes.set_mood(mood)
+                eyes.set_speaking(is_speaking)
+                eyes.set_listening(is_listening)
+                if anim is not None:
+                    eyes.play_animation(anim)
+
+                eyes.step(dt=dt, idle=is_idle)
+                status_line = (
+                    f"{settings.assistant_name.upper()}  |  {latest_recognition.name} "
+                    f"({latest_recognition.confidence:.0f}%)  |  {ai_state.upper()}  "
+                    "|  [C] PiP  [Q] Quit"
+                )
+                display = eyes.render(status_line)
+
+                if show_pip and disp_w >= 352 and disp_h >= 212:
+                    frame, fps = cam.read()
+                    if frame is not None:
+                        hud = draw_confidence_hud(
+                            frame, latest_recognition, fps, hardware.device, router.active_model
+                        )
+                        pip = cv2.resize(hud, (320, 180))
+                        display[16:196, disp_w - 336 : disp_w - 16] = pip
+
+                cv2.imshow(win_name, display)
+                key = cv2.waitKey(1) & 0xFF
+                if key in (ord("q"), ord("Q"), 27):
                     stop_event.set()
                     break
-            except cv2.error:
-                stop_event.set()
-                break
+                if key in (ord("c"), ord("C")):
+                    show_pip = not show_pip
+                try:
+                    if cv2.getWindowProperty(win_name, cv2.WND_PROP_VISIBLE) < 1:
+                        stop_event.set()
+                        break
+                except cv2.error:
+                    stop_event.set()
+                    break
 
-            elapsed = time.perf_counter() - now
-            await asyncio.sleep(max(0.001, frame_budget - elapsed))
+                elapsed = time.perf_counter() - now
+                await asyncio.sleep(max(0.001, frame_budget - elapsed))
 
-    async def voice_loop() -> None:
-        nonlocal ai_state
-        while not stop_event.is_set():
-            try:
-                user_text = await asyncio.wait_for(utterance_queue.get(), timeout=0.25)
-            except TimeoutError:
-                continue
+        async def voice_loop() -> None:
+            nonlocal ai_state
+            while not stop_event.is_set():
+                try:
+                    user_text = await asyncio.wait_for(utterance_queue.get(), timeout=0.25)
+                except TimeoutError:
+                    continue
 
-            active_uid = latest_recognition.user_id
-            active_name = latest_recognition.name if active_uid is not None else None
-            print(f"\n[{active_name or 'USER'}]: {user_text}")
+                active_uid = latest_recognition.user_id
+                active_name = latest_recognition.name if active_uid is not None else None
+                print(f"\n[{active_name or 'USER'}]: {user_text}")
 
-            history = await repo.get_recent_messages(session_id, limit=12)
-            await repo.save_message(session_id, "user", user_text, user_id=active_uid)
+                history = await repo.get_recent_messages(session_id, limit=12)
+                await repo.save_message(session_id, "user", user_text, user_id=active_uid)
 
-            ai_state = "thinking"
-            full_reply: list[str] = []
-            meta: dict = {}
+                ai_state = "thinking"
+                full_reply: list[str] = []
+                meta: dict = {}
+                sentence_q: asyncio.Queue[str | None] = asyncio.Queue()
+                splitter = SentenceStreamSplitter()
 
-            try:
-                print(f"[{settings.assistant_name}]: ", end="", flush=True)
-                async for chunk in router.stream_response(
-                    format_contents(history, user_text),
-                    build_system_prompt(active_name, settings.assistant_name),
-                    telemetry_out=meta,
-                ):
-                    full_reply.append(chunk)
-                    print(chunk, end="", flush=True)
-                print()
+                def _on_start_speaking() -> None:
+                    nonlocal ai_state
+                    ai_state = "speaking"
+
+                tts_task = asyncio.create_task(
+                    speaker.speak_stream(sentence_q, on_playback_start=_on_start_speaking)
+                )
+
+                try:
+                    print(f"[{settings.assistant_name}]: ", end="", flush=True)
+                    async for chunk in router.stream_response(
+                        format_contents(history, user_text),
+                        build_system_prompt(active_name, settings.assistant_name),
+                        telemetry_out=meta,
+                    ):
+                        if stop_event.is_set():
+                            break
+                        full_reply.append(chunk)
+                        print(chunk, end="", flush=True)
+                        for sent in splitter.feed(chunk):
+                            await sentence_q.put(sent)
+                    print()
+
+                    tail = splitter.flush()
+                    if tail and not stop_event.is_set():
+                        await sentence_q.put(tail)
+                    await sentence_q.put(None)
+                    await tts_task
+
+                    telemetry = meta.get("telemetry")
+                    if telemetry is None or telemetry.model_used in (
+                        "offline-fallback",
+                        "no-keys",
+                    ):
+                        eye_tracker.error_until = time.perf_counter() + 2.8
+                        eye_tracker.pending_animation = "startle"
+                except asyncio.CancelledError:
+                    tts_task.cancel()
+                    await asyncio.gather(tts_task, return_exceptions=True)
+                    raise
+                except Exception as exc:
+                    tts_task.cancel()
+                    await asyncio.gather(tts_task, return_exceptions=True)
+                    print(f"[Voice] Turn error: {exc}")
+                    eye_tracker.error_until = time.perf_counter() + 2.8
+                    eye_tracker.pending_animation = "shake"
+                finally:
+                    ai_state = "listening"
 
                 telemetry = meta.get("telemetry")
-                if telemetry is None or telemetry.model_used == "offline-fallback":
-                    eye_tracker.error_until = time.perf_counter() + 2.8
-                    eye_tracker.pending_animation = "startle"
-
                 reply_text = "".join(full_reply).strip()
-                if reply_text:
+                if (
+                    reply_text
+                    and telemetry is not None
+                    and telemetry.model_used not in ("offline-fallback", "no-keys")
+                ):
+                    await repo.save_message(
+                        session_id=session_id,
+                        role="assistant",
+                        content=reply_text,
+                        user_id=active_uid,
+                        model_used=telemetry.model_used,
+                        key_slot=telemetry.key_slot,
+                        latency_ms=telemetry.latency_ms,
+                    )
 
-                    def _on_start_speaking() -> None:
-                        nonlocal ai_state
-                        ai_state = "speaking"
-
-                    await speaker.speak(reply_text, on_playback_start=_on_start_speaking)
-            except Exception as exc:
-                print(f"[Voice] Turn error: {exc}")
-                eye_tracker.error_until = time.perf_counter() + 2.8
-                eye_tracker.pending_animation = "shake"
-            finally:
-                ai_state = "listening"
-            telemetry = meta.get("telemetry")
-            await repo.save_message(
-                session_id=session_id,
-                role="assistant",
-                content="".join(full_reply).strip(),
-                user_id=active_uid,
-                model_used=telemetry.model_used if telemetry else None,
-                key_slot=telemetry.key_slot if telemetry else None,
-                latency_ms=telemetry.latency_ms if telemetry else None,
-            )
-
-    cam.start()
-    listener.start()
-    try:
-        await asyncio.gather(recognition_loop(), render_loop(), voice_loop())
-    finally:
+        cam.start()
+        listener.start()
+        tasks = [
+            asyncio.create_task(recognition_loop()),
+            asyncio.create_task(render_loop()),
+            asyncio.create_task(voice_loop()),
+        ]
+        done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         stop_event.set()
+        for t in pending:
+            t.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+        for t in done:
+            if not t.cancelled():
+                exc = t.exception()
+                if exc is not None:
+                    raise exc
+    finally:
+        for t in tasks:
+            if not t.done():
+                t.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         with contextlib.suppress(Exception):
             import sounddevice as sd
 
             sd.stop()
-        with contextlib.suppress(Exception):
-            cv2.destroyAllWindows()
-        with contextlib.suppress(Exception):
-            listener.stop()
-        with contextlib.suppress(Exception):
-            cam.stop()
-        with contextlib.suppress(Exception):
-            await repo.end_session(session_id)
-        with contextlib.suppress(Exception):
-            await conn.close()
+        if window_created:
+            with contextlib.suppress(Exception):
+                cv2.destroyAllWindows()
+        if listener is not None:
+            with contextlib.suppress(Exception):
+                listener.stop()
+        if cam is not None:
+            with contextlib.suppress(Exception):
+                cam.stop()
+        if repo is not None and session_id is not None:
+            with contextlib.suppress(Exception):
+                await repo.end_session(session_id)
+        if conn is not None:
+            with contextlib.suppress(Exception):
+                await conn.close()
 
 
 def build_parser() -> argparse.ArgumentParser:

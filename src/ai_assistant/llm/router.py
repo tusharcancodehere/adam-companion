@@ -1,5 +1,6 @@
 # Resilient google-genai router with API key rotation and model cascade fallback.
 
+import re
 import time
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
@@ -7,6 +8,9 @@ from typing import Any
 
 from google import genai
 from google.genai import errors, types
+
+_QUOTA_RE = re.compile(r"\b(rate[- _]?limit(?:ed|s)?|quota|too many requests)\b")
+_KEY_INVALID_RE = re.compile(r"\b(api[_ ]key[_ ]invalid|api key not valid|invalid api key)\b")
 
 
 @dataclass(slots=True)
@@ -25,15 +29,18 @@ class ModelTelemetry:
     key_slot: int
     latency_ms: float
     fallback_count: int
+    partial: bool = False
 
 
 def _classify_error(exc: Exception) -> str:
-    # Classify API errors into 'quota', 'auth', or 'transient'.
+    # Classify API errors into 'auth', 'quota', 'model_denied', or 'transient'.
     code = getattr(exc, "code", None)
     msg = str(exc).lower()
-    if code in (401, 403) or "api_key_invalid" in msg or "permission" in msg:
+    if code == 401 or _KEY_INVALID_RE.search(msg) or "unauthenticated" in msg:
         return "auth"
-    if code == 429 or "resource_exhausted" in msg or "quota" in msg or "rate" in msg:
+    if code == 403 or "permission_denied" in msg or "permission denied" in msg:
+        return "model_denied"
+    if code == 429 or "resource_exhausted" in msg or _QUOTA_RE.search(msg):
         return "quota"
     return "transient"
 
@@ -80,6 +87,13 @@ class GenAIRouter:
     ) -> AsyncIterator[str]:
         # Yield text chunks from the first healthy (model, key) pair; fail over cleanly.
         if not self._slots:
+            if telemetry_out is not None:
+                telemetry_out["telemetry"] = ModelTelemetry(
+                    model_used="no-keys",
+                    key_slot=-1,
+                    latency_ms=0.0,
+                    fallback_count=0,
+                )
             yield "No Gemini API keys are configured yet. Please add one to your dot env file."
             return
 
@@ -122,6 +136,14 @@ class GenAIRouter:
                 except (errors.APIError, Exception) as exc:
                     if emitted_any:
                         # Avoid duplicating partial speech if stream dropped mid-sentence.
+                        if telemetry_out is not None:
+                            telemetry_out["telemetry"] = ModelTelemetry(
+                                model_used=model,
+                                key_slot=slot.index,
+                                latency_ms=(time.perf_counter() - start) * 1000.0,
+                                fallback_count=fallbacks,
+                                partial=True,
+                            )
                         return
 
                     fallbacks += 1
@@ -130,7 +152,7 @@ class GenAIRouter:
                     if kind == "auth":
                         # Key is dead for all models — mark globally invalid.
                         slot.invalid = True
-                    elif kind == "quota":
+                    elif kind in ("quota", "model_denied"):
                         # Cooldown is per (model, slot) — backup models are unaffected.
                         self._cooldowns[(model, slot.index)] = (
                             time.monotonic() + self._cooldown_seconds

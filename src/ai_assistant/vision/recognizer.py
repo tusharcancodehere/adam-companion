@@ -57,6 +57,7 @@ class FaceMatcher:
         self._candidate_user_id: int | None = None
         self._candidate_streak = 0
         self._missed_streak = 0
+        self._mismatch_streak = 0
         self._smoothed_confidence = 0.0
 
     def update_enrolled(self, enrolled: list[tuple[int, str, np.ndarray]]) -> None:
@@ -92,7 +93,6 @@ class FaceMatcher:
         self, embedding: np.ndarray | None, bbox: tuple[int, int, int, int] | None = None
     ) -> RecognitionResult:
         if embedding is None:
-            self._candidate_streak = 0
             self._missed_streak += 1
             self._smoothed_confidence *= 1.0 - self._ema_alpha
             if self._locked_user is not None and self._missed_streak < self._unlock_frames:
@@ -105,6 +105,9 @@ class FaceMatcher:
                     bbox=None,
                 )
             self._locked_user = None
+            self._candidate_user_id = None
+            self._candidate_streak = 0
+            self._mismatch_streak = 0
             return RecognitionResult(
                 status="no_face", user_id=None, name="NO FACE", confidence=0.0, bbox=None
             )
@@ -119,18 +122,34 @@ class FaceMatcher:
         if uid is None:
             self._candidate_streak = 0
             if self._locked_user is not None:
-                l_uid, l_name = self._locked_user
-                return RecognitionResult(
-                    status="verifying",
-                    user_id=l_uid,
-                    name=l_name,
-                    confidence=self._smoothed_confidence,
-                    bbox=bbox,
-                )
+                self._mismatch_streak += 1
+                if self._mismatch_streak < self._unlock_frames:
+                    l_uid, l_name = self._locked_user
+                    return RecognitionResult(
+                        status="locked",
+                        user_id=l_uid,
+                        name=l_name,
+                        confidence=self._smoothed_confidence,
+                        bbox=bbox,
+                    )
+                self._locked_user = None
+                self._candidate_user_id = None
             return RecognitionResult(
                 status="unknown",
                 user_id=None,
                 name="UNKNOWN",
+                confidence=self._smoothed_confidence,
+                bbox=bbox,
+            )
+
+        self._mismatch_streak = 0
+        if self._locked_user is not None and uid == self._locked_user[0]:
+            self._candidate_user_id = uid
+            self._candidate_streak = self._lock_frames
+            return RecognitionResult(
+                status="locked",
+                user_id=uid,
+                name=name,
                 confidence=self._smoothed_confidence,
                 bbox=bbox,
             )

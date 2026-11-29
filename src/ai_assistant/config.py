@@ -20,8 +20,7 @@ class Settings(BaseSettings):
     # Gemini API keys and fallback model chain (comma-separated in .env)
     gemini_api_keys: str = ""
     gemini_model_chain: str = (
-        "gemini-3.8-flash,gemini-3.6-flash,gemini-4-hydrogen,"
-        "gemini-3.5-flash-lite,gemini-2.5-flash-lite,gemini-2.5-flash"
+        "gemini-3.8-flash,gemini-3.6-flash,gemini-4-hydrogen,gemini-3.5-flash-lite"
     )
 
     # Hardware preference: auto picks CUDA if available and falls back to CPU
@@ -59,10 +58,13 @@ class Settings(BaseSettings):
     @property
     def eye_color_bgr(self) -> tuple[int, int, int]:
         # Convert #RRGGBB hex string to OpenCV BGR tuple
-        h = self.eye_color_hex.lstrip("#")
+        h = self.eye_color_hex.strip().lstrip("#")
         if len(h) != 6:
             return (255, 232, 56)
-        r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+        try:
+            r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+        except ValueError:
+            return (255, 232, 56)
         return (b, g, r)
 
 

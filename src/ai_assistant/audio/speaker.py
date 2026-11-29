@@ -49,6 +49,7 @@ class SpeechSpeaker:
         kokoro_model_path: Path = Path("models/kokoro-v1.0.onnx"),
         kokoro_voices_path: Path = Path("models/voices-v1.0.bin"),
         mute_event: threading.Event | None = None,
+        onnx_providers: list[str] | None = None,
     ) -> None:
         self._engine = engine
         self._kokoro_voice = kokoro_voice
@@ -57,9 +58,15 @@ class SpeechSpeaker:
         self._kokoro = None
 
         if engine == "kokoro" and kokoro_model_path.exists() and kokoro_voices_path.exists():
+            import onnxruntime as ort
             from kokoro_onnx import Kokoro
 
-            self._kokoro = Kokoro(str(kokoro_model_path), str(kokoro_voices_path))
+            providers = onnx_providers or ["CPUExecutionProvider"]
+            if hasattr(Kokoro, "from_session"):
+                session = ort.InferenceSession(str(kokoro_model_path), providers=providers)
+                self._kokoro = Kokoro.from_session(session, str(kokoro_voices_path))
+            else:
+                self._kokoro = Kokoro(str(kokoro_model_path), str(kokoro_voices_path))
 
     async def speak(
         self,
@@ -82,9 +89,14 @@ class SpeechSpeaker:
         finally:
             self._mute_event.clear()
 
-    async def speak_stream(self, sentences: asyncio.Queue[str | None]) -> None:
-        # Pipeline synthesis & playback over a single OutputStream so sentences flow with zero gap
+    async def speak_stream(
+        self,
+        sentences: asyncio.Queue[str | None],
+        on_playback_start: Callable[[], None] | None = None,
+    ) -> None:
+        # Pipeline synthesis & playback over a single OutputStream so sentences flow with zero gap.
         pcm_q: asyncio.Queue[tuple[np.ndarray, int] | None] = asyncio.Queue(maxsize=4)
+        abort_play = threading.Event()
 
         async def _synth_worker() -> None:
             try:
@@ -98,19 +110,23 @@ class SpeechSpeaker:
                     pcm = await self._synthesize(clean)
                     if pcm is not None:
                         await pcm_q.put(pcm)
-            finally:
-                await pcm_q.put(None)
+            except asyncio.CancelledError:
+                return
+            await pcm_q.put(None)
 
         def _play_worker(loop: asyncio.AbstractEventLoop) -> None:
             stream: sd.OutputStream | None = None
             stream_sr = 0
+            started = False
             try:
-                while True:
+                while not abort_play.is_set():
                     fut = asyncio.run_coroutine_threadsafe(pcm_q.get(), loop)
                     item = fut.result()
-                    if item is None:
+                    if item is None or abort_play.is_set():
                         break
                     samples, sr = item
+                    if samples.ndim == 2:
+                        samples = samples.mean(axis=1)
                     if stream is None or sr != stream_sr:
                         if stream is not None:
                             stream.stop()
@@ -118,7 +134,11 @@ class SpeechSpeaker:
                         stream = sd.OutputStream(samplerate=sr, channels=1, dtype="float32")
                         stream.start()
                         stream_sr = sr
-                    stream.write(samples.reshape(-1, 1))
+                    if not started:
+                        started = True
+                        if on_playback_start is not None:
+                            loop.call_soon_threadsafe(on_playback_start)
+                    stream.write(np.ascontiguousarray(samples, dtype=np.float32).reshape(-1, 1))
             finally:
                 if stream is not None:
                     stream.stop()
@@ -130,9 +150,19 @@ class SpeechSpeaker:
         try:
             await asyncio.to_thread(_play_worker, loop)
             await synth_task
+        except asyncio.CancelledError:
+            abort_play.set()
+            raise
         finally:
+            abort_play.set()
             if not synth_task.done():
                 synth_task.cancel()
+            while not pcm_q.empty():
+                try:
+                    pcm_q.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+            await asyncio.gather(synth_task, return_exceptions=True)
             self._mute_event.clear()
 
     async def _synthesize(self, text: str) -> tuple[np.ndarray, int] | None:

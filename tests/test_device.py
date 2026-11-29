@@ -31,5 +31,8 @@ def test_auto_selects_cuda_when_available(monkeypatch) -> None:
 
 
 def test_missing_cublas_forces_whisper_cpu_fallback(monkeypatch) -> None:
+    import ctranslate2
+
+    monkeypatch.setattr(ctranslate2, "get_cuda_device_count", lambda: 1)
     monkeypatch.setattr(device, "_can_load_cublas12", lambda: False)
     assert device._has_ctranslate2_cuda() is False

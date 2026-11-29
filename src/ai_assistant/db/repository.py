@@ -64,8 +64,10 @@ class Repository:
         await self._conn.commit()
 
     async def get_or_create_user(self, name: str) -> int:
-        """Return existing user ID or create a new user record."""
+        # Return existing user ID or create a new user record.
         clean_name = name.strip()
+        if not clean_name:
+            raise ValueError("User name cannot be blank.")
         async with self._conn.execute("SELECT id FROM users WHERE name = ?", (clean_name,)) as cur:
             row = await cur.fetchone()
             if row is not None:
@@ -79,11 +81,12 @@ class Repository:
         return int(cur.lastrowid)
 
     async def add_face_embedding(self, user_id: int, embedding: np.ndarray) -> None:
-        """Store a normalized float32 face embedding vector for a user."""
+        # Store a normalized float32 face embedding vector for a user.
         vec = np.asarray(embedding, dtype=np.float32)
-        norm = np.linalg.norm(vec)
-        if norm > 0:
-            vec = vec / norm
+        norm = float(np.linalg.norm(vec))
+        if not np.isfinite(norm) or norm <= 0.0:
+            raise ValueError("Face embedding must be finite and non-zero.")
+        vec = vec / norm
 
         await self._conn.execute(
             "INSERT INTO face_embeddings (user_id, embedding, created_at) VALUES (?, ?, ?)",

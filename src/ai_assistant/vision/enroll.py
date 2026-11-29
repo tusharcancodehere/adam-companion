@@ -1,7 +1,6 @@
 """CLI helper to enroll a human face into SQLite from the 720p30fps camera."""
 
 import asyncio
-import time
 
 import cv2
 
@@ -33,18 +32,19 @@ async def enroll_user(
         fps=settings.camera_fps,
     )
 
-    cam.start()
+    win_title = "Face Enrollment (press Q or Esc to cancel)"
     captured = 0
     print(f"Enrolling '{name}'. Look naturally at the camera ({samples} samples needed)...")
 
     try:
+        cam.start()
         while captured < samples:
             frame, _ = cam.read()
             if frame is None:
                 await asyncio.sleep(0.02)
                 continue
 
-            emb, bbox, count = recognizer.extract_embedding(frame)
+            emb, bbox, count = await asyncio.to_thread(recognizer.extract_embedding, frame)
             display = frame.copy()
 
             if count == 1 and emb is not None and bbox is not None:
@@ -61,7 +61,7 @@ async def enroll_user(
                     (80, 220, 100),
                     2,
                 )
-                time.sleep(0.25)
+                await asyncio.sleep(0.25)
             else:
                 msg = "Multiple faces detected" if count > 1 else "Center your face in frame"
                 cv2.putText(
@@ -74,8 +74,14 @@ async def enroll_user(
                     2,
                 )
 
-            cv2.imshow("Face Enrollment (press Q to cancel)", display)
-            if cv2.waitKey(1) & 0xFF == ord("q"):
+            cv2.imshow(win_title, display)
+            key = cv2.waitKey(1) & 0xFF
+            if key in (ord("q"), ord("Q"), 27):
+                break
+            try:
+                if cv2.getWindowProperty(win_title, cv2.WND_PROP_VISIBLE) < 1:
+                    break
+            except cv2.error:
                 break
     finally:
         cam.stop()

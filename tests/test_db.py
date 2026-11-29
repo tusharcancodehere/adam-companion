@@ -41,3 +41,19 @@ async def test_sqlite_wal_and_crud(tmp_path: Path) -> None:
         await repo.end_session(sid)
     finally:
         await conn.close()
+
+
+async def test_repository_rejects_blank_user_and_zero_embedding(tmp_path: Path) -> None:
+    import pytest
+
+    conn = await open_db(tmp_path / "validation.db")
+    try:
+        repo = Repository(conn)
+        await repo.init_schema()
+        with pytest.raises(ValueError, match="blank"):
+            await repo.get_or_create_user("   ")
+        uid = await repo.get_or_create_user("Valid")
+        with pytest.raises(ValueError, match="non-zero"):
+            await repo.add_face_embedding(uid, np.zeros(512, dtype=np.float32))
+    finally:
+        await conn.close()

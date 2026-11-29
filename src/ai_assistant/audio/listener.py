@@ -17,6 +17,7 @@ class SpeechListener:
 
     SAMPLE_RATE = 16000
     CHUNK_SAMPLES = 512  # 32 ms at 16 kHz, required by Silero VAD
+    MAX_SPEECH_CHUNKS = int(30.0 * SAMPLE_RATE / CHUNK_SAMPLES)  # 30s hard cap per utterance
 
     def __init__(
         self,
@@ -38,11 +39,19 @@ class SpeechListener:
 
         self._vad = load_silero_vad()
         self._device = hardware.device
-        self._whisper = WhisperModel(
-            model_name,
-            device=hardware.device,
-            compute_type=hardware.whisper_compute_type,
-        )
+        try:
+            self._whisper = WhisperModel(
+                model_name,
+                device=hardware.device,
+                compute_type=hardware.whisper_compute_type,
+            )
+        except RuntimeError as exc:
+            if hardware.device == "cuda":
+                print(f"[Listener] Whisper CUDA init failed ({exc}); falling back to CPU int8...")
+                self._device = "cpu"
+                self._whisper = WhisperModel(model_name, device="cpu", compute_type="int8")
+            else:
+                raise
 
         self._audio_q: queue.Queue[np.ndarray] = queue.Queue()
         self._running = False
@@ -50,18 +59,23 @@ class SpeechListener:
         self._worker: threading.Thread | None = None
 
     def start(self) -> None:
-        """Start the microphone stream and transcription worker thread."""
+        # Start the microphone stream and transcription worker thread.
         if self._running:
             return
-        self._running = True
-        self._stream = sd.InputStream(
+        stream = sd.InputStream(
             samplerate=self.SAMPLE_RATE,
             channels=1,
             dtype="float32",
             blocksize=self.CHUNK_SAMPLES,
             callback=self._audio_callback,
         )
-        self._stream.start()
+        try:
+            stream.start()
+        except Exception:
+            stream.close()
+            raise
+        self._stream = stream
+        self._running = True
         self._worker = threading.Thread(target=self._process_loop, daemon=True)
         self._worker.start()
 
@@ -77,6 +91,22 @@ class SpeechListener:
         in_speech = False
         silence_count = 0
 
+        def _reset_vad() -> None:
+            if hasattr(self._vad, "reset_states"):
+                self._vad.reset_states()
+
+        def _flush_speech() -> None:
+            nonlocal in_speech, silence_count
+            audio = np.concatenate(speech_buffer)
+            speech_buffer.clear()
+            in_speech = False
+            silence_count = 0
+            _reset_vad()
+            try:
+                self._transcribe_and_emit(audio)
+            except Exception as exc:
+                print(f"[Listener] Transcription error (ignored): {exc}")
+
         while self._running:
             try:
                 chunk = self._audio_q.get(timeout=0.2)
@@ -84,29 +114,37 @@ class SpeechListener:
                 continue
 
             if self._mute_event.is_set():
-                speech_buffer.clear()
-                in_speech = False
-                silence_count = 0
+                if speech_buffer or in_speech:
+                    speech_buffer.clear()
+                    in_speech = False
+                    silence_count = 0
+                    _reset_vad()
                 continue
 
-            prob = float(self._vad(torch.from_numpy(chunk), self.SAMPLE_RATE).item())
+            if len(chunk) != self.CHUNK_SAMPLES:
+                continue
+
+            try:
+                prob = float(self._vad(torch.from_numpy(chunk), self.SAMPLE_RATE).item())
+            except Exception as exc:
+                print(f"[Listener] VAD chunk error (ignored): {exc}")
+                _reset_vad()
+                continue
 
             if prob >= self._vad_threshold:
                 in_speech = True
                 silence_count = 0
                 speech_buffer.append(chunk)
+                if len(speech_buffer) >= self.MAX_SPEECH_CHUNKS:
+                    _flush_speech()
             elif in_speech:
                 speech_buffer.append(chunk)
                 silence_count += 1
-                if silence_count >= self._silence_chunks_to_end:
-                    audio = np.concatenate(speech_buffer)
-                    speech_buffer.clear()
-                    in_speech = False
-                    silence_count = 0
-                    try:
-                        self._transcribe_and_emit(audio)
-                    except Exception as exc:
-                        print(f"[Listener] Transcription error (ignored): {exc}")
+                if (
+                    silence_count >= self._silence_chunks_to_end
+                    or len(speech_buffer) >= self.MAX_SPEECH_CHUNKS
+                ):
+                    _flush_speech()
 
     def _run_whisper(self, audio: np.ndarray) -> str:
         segments, _ = self._whisper.transcribe(
