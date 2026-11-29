@@ -106,3 +106,57 @@ async def test_router_empty_keys_sets_telemetry() -> None:
     out = "".join([c async for c in router.stream_response([], "sys", telemetry_out=meta)])
     assert "No Gemini API keys" in out
     assert meta["telemetry"].model_used == "no-keys"
+
+
+async def test_router_executes_tool_call_and_streams_final_reply() -> None:
+    calls_seen: list[tuple[str, dict[str, Any]]] = []
+
+    class _FakeFC:
+        def __init__(self, name: str, args: dict[str, Any]) -> None:
+            self.name = name
+            self.args = args
+
+    class _ToolChunk:
+        def __init__(self, text: str | None = None, fcs: list[Any] | None = None) -> None:
+            self.text = text
+            self.function_calls = fcs
+            self.candidates = []
+
+    class _ToolModels:
+        def __init__(self) -> None:
+            self.turn = 0
+
+        async def generate_content_stream(self, model: str, contents: list[Any], **kwargs):
+            self.turn += 1
+            if self.turn == 1:
+
+                async def _gen1():
+                    yield _ToolChunk(fcs=[_FakeFC("get_current_datetime", {})])
+
+                return _gen1()
+
+            async def _gen2():
+                yield _ToolChunk(text="It is 11:30 AM.")
+
+            return _gen2()
+
+    client = type("Client", (), {"aio": type("AIO", (), {"models": _ToolModels()})()})()
+    router = GenAIRouter(api_keys=["k1"], model_chain=["m1"], client_factory=lambda _: client)
+
+    async def _exec(name: str, args: dict[str, Any]) -> dict[str, Any]:
+        calls_seen.append((name, args))
+        return {"ok": True, "time": "11:30 AM"}
+
+    out = "".join(
+        [
+            c
+            async for c in router.stream_response(
+                [{"role": "user", "parts": [{"text": "What time is it?"}]}],
+                "sys",
+                tools=["dummy-tool"],
+                tool_executor=_exec,
+            )
+        ]
+    )
+    assert calls_seen == [("get_current_datetime", {})]
+    assert out == "It is 11:30 AM."

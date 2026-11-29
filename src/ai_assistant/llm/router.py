@@ -2,7 +2,7 @@
 
 import re
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -81,11 +81,13 @@ class GenAIRouter:
 
     async def stream_response(
         self,
-        contents: list[dict[str, object]],
+        contents: list[Any],
         system_prompt: str,
         telemetry_out: dict[str, Any] | None = None,
+        tools: list[Any] | None = None,
+        tool_executor: Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
     ) -> AsyncIterator[str]:
-        # Yield text chunks from the first healthy (model, key) pair; fail over cleanly.
+        # Yield text chunks from the first healthy (model, key) pair; handle tool calls & failover.
         if not self._slots:
             if telemetry_out is not None:
                 telemetry_out["telemetry"] = ModelTelemetry(
@@ -99,6 +101,9 @@ class GenAIRouter:
 
         start = time.perf_counter()
         fallbacks = 0
+        cfg_kwargs: dict[str, Any] = {"system_instruction": system_prompt, "temperature": 0.7}
+        if tools:
+            cfg_kwargs["tools"] = tools
 
         for model in self._models:
             now = time.monotonic()
@@ -108,20 +113,47 @@ class GenAIRouter:
 
             for slot in healthy_slots:
                 emitted_any = False
+                working_contents = list(contents)
                 try:
-                    stream = await slot.client.aio.models.generate_content_stream(
-                        model=model,
-                        contents=contents,
-                        config=types.GenerateContentConfig(
-                            system_instruction=system_prompt,
-                            temperature=0.7,
-                        ),
-                    )
-                    async for chunk in stream:
-                        text = getattr(chunk, "text", None)
-                        if text:
-                            emitted_any = True
-                            yield text
+                    for _hop in range(4):
+                        pending_calls: list[Any] = []
+                        model_parts: list[Any] = []
+                        stream = await slot.client.aio.models.generate_content_stream(
+                            model=model,
+                            contents=working_contents,
+                            config=types.GenerateContentConfig(**cfg_kwargs),
+                        )
+                        async for chunk in stream:
+                            fcs = getattr(chunk, "function_calls", None)
+                            if fcs:
+                                pending_calls.extend(fcs)
+                                cands = getattr(chunk, "candidates", None) or []
+                                if cands and getattr(cands[0], "content", None):
+                                    model_parts.extend(cands[0].content.parts or [])
+                            text = getattr(chunk, "text", None)
+                            if text:
+                                emitted_any = True
+                                yield text
+
+                        if not pending_calls or tool_executor is None:
+                            break
+
+                        if not model_parts:
+                            model_parts = [
+                                types.Part.from_function_call(
+                                    name=fc.name, args=dict(fc.args or {})
+                                )
+                                for fc in pending_calls
+                            ]
+                        working_contents.append(types.Content(role="model", parts=model_parts))
+
+                        response_parts: list[Any] = []
+                        for fc in pending_calls:
+                            result = await tool_executor(fc.name, dict(fc.args or {}))
+                            response_parts.append(
+                                types.Part.from_function_response(name=fc.name, response=result)
+                            )
+                        working_contents.append(types.Content(role="user", parts=response_parts))
 
                     self.active_model = model
                     if telemetry_out is not None:

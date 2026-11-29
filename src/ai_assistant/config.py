@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 from typing import Literal
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Silence noisy Windows symlink warnings from huggingface_hub
@@ -46,6 +47,26 @@ class Settings(BaseSettings):
 
     # SQLite database path
     db_path: Path = Path("data/assistant.db")
+
+    # Jarvis OS Action Permissions (edit directly here or override via .env)
+    enable_os_actions: bool = True
+    allow_open_urls: bool = True
+    allow_open_apps: bool = True
+    allow_timers: bool = True
+    allow_web_search: bool = True
+
+    # Add or remove applications Adam is allowed to launch ("spoken name": "executable/target")
+    allowed_apps: dict[str, str] = Field(
+        default_factory=lambda: {
+            "notepad": "notepad.exe",
+            "calculator": "calc.exe",
+            "explorer": "explorer.exe",
+            "terminal": "wt.exe",
+            "chrome": "chrome.exe",
+            "edge": "msedge.exe",
+            "vscode": "code",
+        }
+    )
 
     @property
     def api_keys_list(self) -> list[str]:

@@ -23,6 +23,7 @@ from ai_assistant.config import Settings  # noqa: E402
 from ai_assistant.db import Repository, open_db  # noqa: E402
 from ai_assistant.device import resolve_hardware  # noqa: E402
 from ai_assistant.llm import GenAIRouter, build_system_prompt, format_contents  # noqa: E402
+from ai_assistant.tools import JarvisToolkit  # noqa: E402
 from ai_assistant.vision import (  # noqa: E402
     CameraStream,
     EyeAnimation,
@@ -202,6 +203,7 @@ async def run_assistant(settings: Settings) -> None:
     session_id = None
     cam = None
     listener = None
+    toolkit = None
     window_created = False
     tasks: list[asyncio.Task] = []
 
@@ -254,6 +256,30 @@ async def run_assistant(settings: Settings) -> None:
         frame_dims = (settings.camera_width, settings.camera_height)
         ai_state = "listening"  # listening | thinking | speaking
         eye_tracker = _EyeTransitionState()
+        tts_lock = asyncio.Lock()
+
+        async def _on_timer_done(label: str) -> None:
+            nonlocal ai_state
+            if stop_event.is_set():
+                return
+            msg = f"Heads up, your {label} timer is up!"
+            print(f"\n[{settings.assistant_name}]: {msg}")
+            async with tts_lock:
+                if stop_event.is_set():
+                    return
+                eye_tracker.pending_animation = "wink"
+
+                def _on_timer_speak() -> None:
+                    nonlocal ai_state
+                    ai_state = "speaking"
+
+                try:
+                    await speaker.speak(msg, on_playback_start=_on_timer_speak)
+                finally:
+                    ai_state = "listening"
+
+        toolkit = JarvisToolkit(settings, on_timer_done=_on_timer_done)
+        gemini_tools = toolkit.gemini_tools()
 
         win_name = settings.assistant_name
         cv2.namedWindow(win_name, cv2.WINDOW_NORMAL)
@@ -383,6 +409,21 @@ async def run_assistant(settings: Settings) -> None:
                     stop_event.set()
                     break
 
+                if _is_quit_phrase(user_text, settings.assistant_name):
+                    bye_reply = (
+                        f"Goodbye{f', {active_name}' if active_name else ''}! Catch you later."
+                    )
+                    print(f"[{settings.assistant_name}]: {bye_reply}")
+
+                    def _on_bye_speaking() -> None:
+                        nonlocal ai_state
+                        ai_state = "speaking"
+
+                    with contextlib.suppress(Exception):
+                        await speaker.speak(bye_reply, on_playback_start=_on_bye_speaking)
+                    stop_event.set()
+                    break
+
                 ai_state = "thinking"
                 full_reply: list[str] = []
                 meta: dict = {}
@@ -393,50 +434,53 @@ async def run_assistant(settings: Settings) -> None:
                     nonlocal ai_state
                     ai_state = "speaking"
 
-                tts_task = asyncio.create_task(
-                    speaker.speak_stream(sentence_q, on_playback_start=_on_start_speaking)
-                )
+                async with tts_lock:
+                    tts_task = asyncio.create_task(
+                        speaker.speak_stream(sentence_q, on_playback_start=_on_start_speaking)
+                    )
 
-                try:
-                    print(f"[{settings.assistant_name}]: ", end="", flush=True)
-                    async for chunk in router.stream_response(
-                        format_contents(history, user_text),
-                        build_system_prompt(active_name, settings.assistant_name),
-                        telemetry_out=meta,
-                    ):
-                        if stop_event.is_set():
-                            break
-                        full_reply.append(chunk)
-                        print(chunk, end="", flush=True)
-                        for sent in splitter.feed(chunk):
-                            await sentence_q.put(sent)
-                    print()
+                    try:
+                        print(f"[{settings.assistant_name}]: ", end="", flush=True)
+                        async for chunk in router.stream_response(
+                            format_contents(history, user_text),
+                            build_system_prompt(active_name, settings.assistant_name),
+                            telemetry_out=meta,
+                            tools=gemini_tools,
+                            tool_executor=toolkit.execute,
+                        ):
+                            if stop_event.is_set():
+                                break
+                            full_reply.append(chunk)
+                            print(chunk, end="", flush=True)
+                            for sent in splitter.feed(chunk):
+                                await sentence_q.put(sent)
+                        print()
 
-                    tail = splitter.flush()
-                    if tail and not stop_event.is_set():
-                        await sentence_q.put(tail)
-                    await sentence_q.put(None)
-                    await tts_task
+                        tail = splitter.flush()
+                        if tail and not stop_event.is_set():
+                            await sentence_q.put(tail)
+                        await sentence_q.put(None)
+                        await tts_task
 
-                    telemetry = meta.get("telemetry")
-                    if telemetry is None or telemetry.model_used in (
-                        "offline-fallback",
-                        "no-keys",
-                    ):
+                        telemetry = meta.get("telemetry")
+                        if telemetry is None or telemetry.model_used in (
+                            "offline-fallback",
+                            "no-keys",
+                        ):
+                            eye_tracker.error_until = time.perf_counter() + 2.8
+                            eye_tracker.pending_animation = "startle"
+                    except asyncio.CancelledError:
+                        tts_task.cancel()
+                        await asyncio.gather(tts_task, return_exceptions=True)
+                        raise
+                    except Exception as exc:
+                        tts_task.cancel()
+                        await asyncio.gather(tts_task, return_exceptions=True)
+                        print(f"[Voice] Turn error: {exc}")
                         eye_tracker.error_until = time.perf_counter() + 2.8
-                        eye_tracker.pending_animation = "startle"
-                except asyncio.CancelledError:
-                    tts_task.cancel()
-                    await asyncio.gather(tts_task, return_exceptions=True)
-                    raise
-                except Exception as exc:
-                    tts_task.cancel()
-                    await asyncio.gather(tts_task, return_exceptions=True)
-                    print(f"[Voice] Turn error: {exc}")
-                    eye_tracker.error_until = time.perf_counter() + 2.8
-                    eye_tracker.pending_animation = "shake"
-                finally:
-                    ai_state = "listening"
+                        eye_tracker.pending_animation = "shake"
+                    finally:
+                        ai_state = "listening"
 
                 telemetry = meta.get("telemetry")
                 reply_text = "".join(full_reply).strip()
@@ -473,6 +517,8 @@ async def run_assistant(settings: Settings) -> None:
                 if exc is not None:
                     raise exc
     finally:
+        if toolkit is not None:
+            toolkit.cancel_timers()
         for t in tasks:
             if not t.done():
                 t.cancel()

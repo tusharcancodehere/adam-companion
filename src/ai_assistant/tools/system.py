@@ -1,0 +1,322 @@
+# Jarvis real-time system, web, timer, and configurable OS-action tools.
+
+import asyncio
+import ctypes
+import json
+import os
+import shutil
+import subprocess
+import urllib.parse
+import urllib.request
+import webbrowser
+from collections.abc import Awaitable, Callable
+from datetime import datetime
+from typing import Any
+
+from google.genai import types
+
+from ai_assistant.config import Settings
+
+
+class _MEMORYSTATUSEX(ctypes.Structure):
+    _fields_ = [
+        ("dwLength", ctypes.c_ulong),
+        ("dwMemoryLoad", ctypes.c_ulong),
+        ("ullTotalPhys", ctypes.c_ulonglong),
+        ("ullAvailPhys", ctypes.c_ulonglong),
+        ("ullTotalPageFile", ctypes.c_ulonglong),
+        ("ullAvailPageFile", ctypes.c_ulonglong),
+        ("ullTotalVirtual", ctypes.c_ulonglong),
+        ("ullAvailVirtual", ctypes.c_ulonglong),
+        ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+    ]
+
+
+class _SYSTEM_POWER_STATUS(ctypes.Structure):
+    _fields_ = [
+        ("ACLineStatus", ctypes.c_byte),
+        ("BatteryFlag", ctypes.c_byte),
+        ("BatteryLifePercent", ctypes.c_byte),
+        ("SystemStatusFlag", ctypes.c_byte),
+        ("BatteryLifeTime", ctypes.c_ulong),
+        ("BatteryFullLifeTime", ctypes.c_ulong),
+    ]
+
+
+def _read_windows_memory_and_battery() -> dict[str, Any]:
+    info: dict[str, Any] = {"cpu_cores": os.cpu_count() or 1}
+    if os.name != "nt":
+        return info
+    mem = _MEMORYSTATUSEX()
+    mem.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+    if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(mem)):
+        gb = 1024.0**3
+        info["ram_used_pct"] = int(mem.dwMemoryLoad)
+        info["ram_total_gb"] = round(mem.ullTotalPhys / gb, 1)
+        info["ram_free_gb"] = round(mem.ullAvailPhys / gb, 1)
+    pwr = _SYSTEM_POWER_STATUS()
+    if (
+        ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(pwr))
+        and pwr.BatteryLifePercent <= 100
+    ):
+        info["battery_pct"] = int(pwr.BatteryLifePercent)
+        info["ac_plugged"] = pwr.ACLineStatus == 1
+    return info
+
+
+def _read_gpu_status() -> dict[str, Any] | None:
+    exe = shutil.which("nvidia-smi")
+    if not exe:
+        return None
+    try:
+        out = subprocess.check_output(
+            [
+                exe,
+                "--query-gpu=name,memory.used,memory.total,utilization.gpu",
+                "--format=csv,noheader,nounits",
+            ],
+            text=True,
+            timeout=2.0,
+        ).strip()
+    except Exception:
+        return None
+    if not out:
+        return None
+    parts = [p.strip() for p in out.splitlines()[0].split(",")]
+    if len(parts) < 4:
+        return None
+    return {
+        "gpu_name": parts[0],
+        "vram_used_mb": parts[1],
+        "vram_total_mb": parts[2],
+        "gpu_util_pct": parts[3],
+    }
+
+
+def _fetch_ddg_summary(query: str) -> dict[str, Any]:
+    url = "https://api.duckduckgo.com/?" + urllib.parse.urlencode(
+        {"q": query, "format": "json", "no_html": "1", "skip_disambig": "1"}
+    )
+    req = urllib.request.Request(url, headers={"User-Agent": "AdamAssistant/1.0"})
+    with urllib.request.urlopen(req, timeout=4.0) as resp:
+        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    snippets: list[str] = []
+    if data.get("AbstractText"):
+        snippets.append(str(data["AbstractText"]))
+    if data.get("Answer"):
+        snippets.append(str(data["Answer"]))
+    for topic in data.get("RelatedTopics", [])[:3]:
+        if isinstance(topic, dict) and topic.get("Text"):
+            snippets.append(str(topic["Text"]))
+    return {
+        "query": query,
+        "summary": " | ".join(snippets) if snippets else "No instant summary found.",
+        "source": data.get("AbstractURL") or "",
+    }
+
+
+class JarvisToolkit:
+    # Exposes safe, config-gated local & web tools to Gemini function calling.
+
+    def __init__(
+        self,
+        settings: Settings,
+        on_timer_done: Callable[[str], Awaitable[None]] | None = None,
+    ) -> None:
+        self._settings = settings
+        self._on_timer_done = on_timer_done
+        self._timers: set[asyncio.Task[None]] = set()
+
+    def gemini_tools(self) -> list[types.Tool]:
+        decls = [
+            types.FunctionDeclaration(
+                name="get_current_datetime",
+                description="Get the current local date, day of the week, and time.",
+            ),
+            types.FunctionDeclaration(
+                name="get_system_status",
+                description="Get local PC CPU, RAM, GPU VRAM, and battery status.",
+            ),
+        ]
+        if self._settings.allow_web_search:
+            decls.append(
+                types.FunctionDeclaration(
+                    name="web_search",
+                    description=(
+                        "Search the web for quick current facts, definitions, or news summaries."
+                    ),
+                    parameters=types.Schema(
+                        type=types.Type.OBJECT,
+                        properties={
+                            "query": types.Schema(
+                                type=types.Type.STRING, description="Concise search query"
+                            )
+                        },
+                        required=["query"],
+                    ),
+                )
+            )
+        if self._settings.enable_os_actions and self._settings.allow_timers:
+            decls.append(
+                types.FunctionDeclaration(
+                    name="set_timer",
+                    description="Set a countdown timer in seconds with a short label.",
+                    parameters=types.Schema(
+                        type=types.Type.OBJECT,
+                        properties={
+                            "seconds": types.Schema(
+                                type=types.Type.INTEGER,
+                                description="Duration in seconds (1 to 86400)",
+                            ),
+                            "label": types.Schema(
+                                type=types.Type.STRING, description="Short timer label"
+                            ),
+                        },
+                        required=["seconds"],
+                    ),
+                )
+            )
+        if self._settings.enable_os_actions and self._settings.allow_open_urls:
+            decls.append(
+                types.FunctionDeclaration(
+                    name="open_url",
+                    description="Open an http or https website URL in the user's default browser.",
+                    parameters=types.Schema(
+                        type=types.Type.OBJECT,
+                        properties={
+                            "url": types.Schema(
+                                type=types.Type.STRING, description="Full http(s) URL to open"
+                            )
+                        },
+                        required=["url"],
+                    ),
+                )
+            )
+        if self._settings.enable_os_actions and self._settings.allow_open_apps:
+            apps_csv = ", ".join(sorted(self._settings.allowed_apps.keys()))
+            decls.append(
+                types.FunctionDeclaration(
+                    name="open_application",
+                    description=f"Launch an allowed desktop app. Allowed names: {apps_csv}.",
+                    parameters=types.Schema(
+                        type=types.Type.OBJECT,
+                        properties={
+                            "app_name": types.Schema(
+                                type=types.Type.STRING,
+                                description="Allowed application name from the configured list",
+                            )
+                        },
+                        required=["app_name"],
+                    ),
+                )
+            )
+        return [types.Tool(function_declarations=decls)]
+
+    async def execute(self, name: str, args: dict[str, Any] | None = None) -> dict[str, Any]:
+        params = args or {}
+        handlers = {
+            "get_current_datetime": self._get_current_datetime,
+            "get_system_status": self._get_system_status,
+            "web_search": self._web_search,
+            "set_timer": self._set_timer,
+            "open_url": self._open_url,
+            "open_application": self._open_application,
+        }
+        handler = handlers.get(name)
+        if handler is None:
+            return {"ok": False, "error": f"Unknown tool '{name}'."}
+        return await handler(params)
+
+    async def _get_current_datetime(self, _: dict[str, Any]) -> dict[str, Any]:
+        now = datetime.now()
+        return {
+            "ok": True,
+            "date": now.strftime("%A, %B %d, %Y"),
+            "time": now.strftime("%I:%M %p").lstrip("0"),
+        }
+
+    async def _get_system_status(self, _: dict[str, Any]) -> dict[str, Any]:
+        status = await asyncio.to_thread(_read_windows_memory_and_battery)
+        gpu = await asyncio.to_thread(_read_gpu_status)
+        if gpu:
+            status.update(gpu)
+        status["ok"] = True
+        return status
+
+    async def _web_search(self, params: dict[str, Any]) -> dict[str, Any]:
+        if not self._settings.allow_web_search:
+            return {"ok": False, "error": "Web search is disabled in config."}
+        query = str(params.get("query", "")).strip()
+        if not query:
+            return {"ok": False, "error": "Search query cannot be empty."}
+        try:
+            res = await asyncio.to_thread(_fetch_ddg_summary, query)
+            return {"ok": True, **res}
+        except Exception as exc:
+            return {"ok": False, "error": f"Web lookup failed: {exc}"}
+
+    async def _set_timer(self, params: dict[str, Any]) -> dict[str, Any]:
+        if not (self._settings.enable_os_actions and self._settings.allow_timers):
+            return {"ok": False, "error": "Timers are disabled in config."}
+        try:
+            seconds = int(params.get("seconds", 0))
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "Timer seconds must be a whole number."}
+        if seconds < 1 or seconds > 86400:
+            return {"ok": False, "error": "Timer must be between 1 second and 24 hours."}
+        label = str(params.get("label") or "Timer").strip()[:60]
+
+        async def _run_timer() -> None:
+            await asyncio.sleep(seconds)
+            if self._on_timer_done is not None:
+                await self._on_timer_done(label)
+
+        task = asyncio.create_task(_run_timer())
+        self._timers.add(task)
+        task.add_done_callback(self._timers.discard)
+        return {"ok": True, "seconds": seconds, "label": label}
+
+    async def _open_url(self, params: dict[str, Any]) -> dict[str, Any]:
+        if not (self._settings.enable_os_actions and self._settings.allow_open_urls):
+            return {"ok": False, "error": "Opening URLs is disabled in config."}
+        url = str(params.get("url", "")).strip()
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            return {"ok": False, "error": "Only valid http or https URLs are allowed."}
+        opened = await asyncio.to_thread(webbrowser.open, url)
+        return {"ok": bool(opened), "url": url}
+
+    async def _open_application(self, params: dict[str, Any]) -> dict[str, Any]:
+        if not (self._settings.enable_os_actions and self._settings.allow_open_apps):
+            return {"ok": False, "error": "Opening applications is disabled in config."}
+        key = str(params.get("app_name", "")).strip().lower()
+        target = self._settings.allowed_apps.get(key)
+        if not target:
+            allowed = ", ".join(sorted(self._settings.allowed_apps.keys()))
+            return {"ok": False, "error": f"'{key}' is not in allowed_apps ({allowed})."}
+        try:
+            await asyncio.to_thread(subprocess.Popen, [target], shell=False)
+            return {"ok": True, "app": key, "target": target}
+        except OSError as exc:
+            return {"ok": False, "error": f"Could not launch {key}: {exc}"}
+
+    def cancel_timers(self) -> None:
+        for t in list(self._timers):
+            t.cancel()
+        self._timers.clear()
+
+
+if __name__ == "__main__":
+
+    async def _self_test() -> None:
+        cfg = Settings(_env_file=None)
+        tk = JarvisToolkit(cfg)
+        dt = await tk.execute("get_current_datetime")
+        st = await tk.execute("get_system_status")
+        bad_url = await tk.execute("open_url", {"url": "file:///C:/Windows"})
+        bad_app = await tk.execute("open_application", {"app_name": "rm_rf"})
+        assert dt["ok"] and st["ok"]
+        assert not bad_url["ok"] and not bad_app["ok"]
+        print("tools/system.py self-test passed:", dt, st)
+
+    asyncio.run(_self_test())

@@ -1,0 +1,50 @@
+# Unit tests for JarvisToolkit system, timer, and configurable OS-action guardrails.
+
+import asyncio
+
+from ai_assistant.config import Settings
+from ai_assistant.tools import JarvisToolkit
+
+
+async def test_toolkit_datetime_and_system_status() -> None:
+    tk = JarvisToolkit(Settings(_env_file=None))
+    dt = await tk.execute("get_current_datetime")
+    st = await tk.execute("get_system_status")
+    assert dt["ok"] is True and dt["date"] and dt["time"]
+    assert st["ok"] is True and st["cpu_cores"] >= 1
+
+
+async def test_toolkit_respects_config_os_action_toggles() -> None:
+    disabled_cfg = Settings(_env_file=None, enable_os_actions=False, allow_web_search=False)
+    tk = JarvisToolkit(disabled_cfg)
+
+    decl_names = {d.name for d in tk.gemini_tools()[0].function_declarations}
+    assert decl_names == {"get_current_datetime", "get_system_status"}
+
+    assert (await tk.execute("open_url", {"url": "https://example.com"}))["ok"] is False
+    assert (await tk.execute("open_application", {"app_name": "notepad"}))["ok"] is False
+    assert (await tk.execute("set_timer", {"seconds": 1}))["ok"] is False
+    assert (await tk.execute("web_search", {"query": "python"}))["ok"] is False
+
+
+async def test_toolkit_rejects_unsafe_url_and_unlisted_app() -> None:
+    cfg = Settings(_env_file=None, allowed_apps={"notepad": "notepad.exe"})
+    tk = JarvisToolkit(cfg)
+
+    bad_url = await tk.execute("open_url", {"url": "file:///C:/Windows/System32"})
+    bad_app = await tk.execute("open_application", {"app_name": "powershell"})
+    assert bad_url["ok"] is False
+    assert bad_app["ok"] is False
+
+
+async def test_toolkit_timer_fires_callback() -> None:
+    fired: list[str] = []
+
+    async def _on_done(label: str) -> None:
+        fired.append(label)
+
+    tk = JarvisToolkit(Settings(_env_file=None), on_timer_done=_on_done)
+    res = await tk.execute("set_timer", {"seconds": 1, "label": "tea"})
+    assert res["ok"] is True
+    await asyncio.sleep(1.15)
+    assert fired == ["tea"]
