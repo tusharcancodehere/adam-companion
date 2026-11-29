@@ -56,6 +56,7 @@ class Settings(BaseSettings):
     allow_open_apps: bool = True
     allow_timers: bool = True
     allow_web_search: bool = True
+    allow_camera_vision: bool = True
 
     # Add or remove applications Adam is allowed to launch ("spoken name": "executable/target")
     allowed_apps: dict[str, str] = Field(

@@ -285,6 +285,8 @@ async def run_assistant(settings: Settings) -> None:
             on_timer_done=_on_timer_done,
             repo=repo,
             get_active_user_id=lambda: latest_recognition.user_id,
+            get_latest_frame=lambda: cam.read()[0],
+            vision_router=router,
         )
         gemini_tools = toolkit.gemini_tools()
 

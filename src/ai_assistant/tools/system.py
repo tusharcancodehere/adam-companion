@@ -152,11 +152,15 @@ class JarvisToolkit:
         on_timer_done: Callable[[str], Awaitable[None]] | None = None,
         repo: Any | None = None,
         get_active_user_id: Callable[[], int | None] | None = None,
+        get_latest_frame: Callable[[], Any] | None = None,
+        vision_router: Any | None = None,
     ) -> None:
         self._settings = settings
         self._on_timer_done = on_timer_done
         self._repo = repo
         self._get_active_user_id = get_active_user_id
+        self._get_latest_frame = get_latest_frame
+        self._vision_router = vision_router
         self._timers: set[asyncio.Task[None]] = set()
 
     def gemini_tools(self) -> list[types.Tool]:
@@ -279,6 +283,30 @@ class JarvisToolkit:
                     ),
                 ]
             )
+        if (
+            self._settings.allow_camera_vision
+            and self._get_latest_frame is not None
+            and self._vision_router is not None
+        ):
+            decls.append(
+                types.FunctionDeclaration(
+                    name="look_at_camera",
+                    description=(
+                        "Inspect the current live webcam frame to answer what the user "
+                        "is holding, showing, or looking at."
+                    ),
+                    parameters=types.Schema(
+                        type=types.Type.OBJECT,
+                        properties={
+                            "question": types.Schema(
+                                type=types.Type.STRING,
+                                description="What to look for or read in the webcam image",
+                            )
+                        },
+                        required=["question"],
+                    ),
+                )
+            )
         return [types.Tool(function_declarations=decls)]
 
     async def execute(self, name: str, args: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -293,6 +321,7 @@ class JarvisToolkit:
             "remember_fact": self._remember_fact,
             "recall_facts": self._recall_facts,
             "forget_fact": self._forget_fact,
+            "look_at_camera": self._look_at_camera,
         }
         handler = handlers.get(name)
         if handler is None:
@@ -398,6 +427,24 @@ class JarvisToolkit:
             return {"ok": False, "error": "Keyword cannot be empty."}
         deleted = await self._repo.forget_memory(kw, user_id=self._active_uid())
         return {"ok": True, "deleted": deleted}
+
+    async def _look_at_camera(self, params: dict[str, Any]) -> dict[str, Any]:
+        if not self._settings.allow_camera_vision:
+            return {"ok": False, "error": "Camera vision is disabled in config."}
+        if self._get_latest_frame is None or self._vision_router is None:
+            return {"ok": False, "error": "Camera vision is not connected."}
+        frame = self._get_latest_frame()
+        if frame is None:
+            return {"ok": False, "error": "No camera frame is available yet."}
+
+        import cv2
+
+        ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 82])
+        if not ok:
+            return {"ok": False, "error": "Failed to encode camera frame."}
+        question = str(params.get("question") or "Describe briefly what you see.").strip()
+        desc = await self._vision_router.analyze_image(bytes(buf), question)
+        return {"ok": True, "observation": desc}
 
     def cancel_timers(self) -> None:
         for t in list(self._timers):

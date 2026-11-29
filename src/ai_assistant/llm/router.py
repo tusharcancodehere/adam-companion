@@ -200,6 +200,48 @@ class GenAIRouter:
             )
         yield "All Gemini models and keys are temporarily busy. Give me just a moment."
 
+    async def analyze_image(
+        self,
+        image_bytes: bytes,
+        prompt: str,
+        mime_type: str = "image/jpeg",
+    ) -> str:
+        # Inspect a single webcam frame using the same model/key cascade.
+        if not self._slots:
+            return "No Gemini API keys are configured."
+
+        contents = [
+            types.Content(
+                role="user",
+                parts=[
+                    types.Part.from_bytes(data=image_bytes, mime_type=mime_type),
+                    types.Part.from_text(text=prompt),
+                ],
+            )
+        ]
+        for model in self._models:
+            now = time.monotonic()
+            for slot in (s for s in self._slots if self._slot_ok(model, s, now)):
+                try:
+                    resp = await slot.client.aio.models.generate_content(
+                        model=model,
+                        contents=contents,
+                        config=types.GenerateContentConfig(temperature=0.3),
+                    )
+                    text = getattr(resp, "text", None)
+                    if text:
+                        return text.strip()
+                except (errors.APIError, Exception) as exc:
+                    kind = _classify_error(exc)
+                    if kind == "auth":
+                        slot.invalid = True
+                    elif kind in ("quota", "model_denied"):
+                        self._cooldowns[(model, slot.index)] = (
+                            time.monotonic() + self._cooldown_seconds
+                        )
+                    continue
+        return "Could not analyze the camera image right now."
+
 
 if __name__ == "__main__":
     import asyncio

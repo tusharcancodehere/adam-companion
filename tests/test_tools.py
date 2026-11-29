@@ -97,3 +97,29 @@ async def test_toolkit_memory_tools(tmp_path) -> None:
         assert forgot["ok"] is True and forgot["deleted"] == 1
     finally:
         await conn.close()
+
+
+async def test_toolkit_look_at_camera() -> None:
+    import numpy as np
+
+    class _FakeVisionRouter:
+        def __init__(self) -> None:
+            self.seen_prompt = ""
+            self.seen_bytes = 0
+
+        async def analyze_image(self, image_bytes: bytes, prompt: str) -> str:
+            self.seen_bytes = len(image_bytes)
+            self.seen_prompt = prompt
+            return "You are holding a blue coffee mug."
+
+    fake_frame = np.zeros((120, 160, 3), dtype=np.uint8)
+    vr = _FakeVisionRouter()
+    tk = JarvisToolkit(
+        Settings(_env_file=None),
+        get_latest_frame=lambda: fake_frame,
+        vision_router=vr,
+    )
+    res = await tk.execute("look_at_camera", {"question": "What am I holding?"})
+    assert res["ok"] is True
+    assert "blue coffee mug" in res["observation"]
+    assert vr.seen_bytes > 100 and vr.seen_prompt == "What am I holding?"
