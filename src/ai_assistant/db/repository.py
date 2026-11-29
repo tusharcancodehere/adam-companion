@@ -1,4 +1,4 @@
-"""Repository for users, face embeddings, sessions, recognition events, and messages."""
+# Repository for users, face embeddings, sessions, recognition events, and messages.
 
 from datetime import UTC, datetime
 from typing import Any
@@ -12,13 +12,13 @@ def _utc_now() -> str:
 
 
 class Repository:
-    """Thin async data-access layer over SQLite."""
+    # Thin async data-access layer over SQLite.
 
     def __init__(self, conn: aiosqlite.Connection) -> None:
         self._conn = conn
 
     async def init_schema(self) -> None:
-        """Create required tables if they do not already exist."""
+        # Create required tables if they do not already exist.
         await self._conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS users (
@@ -103,7 +103,7 @@ class Repository:
         await self._conn.commit()
 
     async def load_all_embeddings(self) -> list[tuple[int, str, np.ndarray]]:
-        """Load all enrolled (user_id, name, float32_embedding) tuples."""
+        # Load all enrolled (user_id, name, float32_embedding) tuples.
         query = """
             SELECT u.id AS user_id, u.name AS name, f.embedding AS embedding
             FROM face_embeddings f
@@ -117,7 +117,7 @@ class Repository:
         return results
 
     async def start_session(self) -> int:
-        """Create a new conversation session and return its ID."""
+        # Create a new conversation session and return its ID.
         cur = await self._conn.execute(
             "INSERT INTO sessions (started_at) VALUES (?)", (_utc_now(),)
         )
@@ -125,7 +125,7 @@ class Repository:
         return int(cur.lastrowid)
 
     async def end_session(self, session_id: int) -> None:
-        """Mark a conversation session as ended."""
+        # Mark a conversation session as ended.
         await self._conn.execute(
             "UPDATE sessions SET ended_at = ? WHERE id = ?", (_utc_now(), session_id)
         )
@@ -138,7 +138,7 @@ class Repository:
         confidence: float,
         status: str,
     ) -> None:
-        """Record a face recognition state transition."""
+        # Record a face recognition state transition.
         await self._conn.execute(
             """
             INSERT INTO recognition_events (session_id, user_id, confidence, status, timestamp)
@@ -158,7 +158,7 @@ class Repository:
         key_slot: int | None = None,
         latency_ms: float | None = None,
     ) -> None:
-        """Persist a user or assistant turn along with API telemetry."""
+        # Persist a user or assistant turn along with API telemetry.
         await self._conn.execute(
             """
             INSERT INTO messages
@@ -170,7 +170,7 @@ class Repository:
         await self._conn.commit()
 
     async def get_recent_messages(self, session_id: int, limit: int = 12) -> list[dict[str, str]]:
-        """Return the most recent messages for a session in chronological order."""
+        # Return the most recent messages for a session in chronological order.
         query = """
             SELECT role, content
             FROM messages

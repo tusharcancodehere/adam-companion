@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- **Wake / Sleep Mode:** Voice commands (*"Go to sleep"* → `sleepy` eyes; *"Hey Adam"* / *"Wake up"* to resume, including inline queries like *"Hey Adam what time is it"*).
+- **Interruptible Speech (Barge-In):** Press `Space` during playback or speak loudly (`enable_voice_barge_in`) to interrupt Adam mid-sentence cleanly.
+- **Subtle Jarvis Audio FX (`src/ai_assistant/audio/sfx.py`):** Synthesized `wake`, `sleep`, `timer`, and `error` chimes.
+- **Cross-Session Long-Term Memory:** `user_memories` SQLite table + `remember_fact` / `recall_facts` / `forget_fact` tools injected into Adam's system prompt.
+- **On-Demand Webcam Vision:** `look_at_camera` tool + `GenAIRouter.analyze_image` for live JPEG frame inspection.
+- **Upgraded Web Search:** DuckDuckGo HTML results fallback when Instant Answer returns empty.
+- **Repo & DevOps Polish:** Added `.env.example`, MIT `LICENSE`, `.github/workflows/ci.yml`, `adam` CLI entrypoint, configurable `vad_threshold`/`silence_chunks_to_end`, and expanded tests (39/39 passing).
+
 ## v0.1.0-beta.1 (2026-11-29)
 
 First public beta release of **Adam Companion** (`adam-companion`).

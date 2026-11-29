@@ -1,4 +1,4 @@
-"""Human-like neural TTS speaker (kokoro-onnx primary, edge-tts fallback)."""
+# Human-like neural TTS speaker (kokoro-onnx primary, edge-tts fallback).
 
 import asyncio
 import io
@@ -17,13 +17,13 @@ _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
 
 
 class SentenceStreamSplitter:
-    """Buffers streamed LLM text tokens and yields complete sentences for low-latency TTS."""
+    # Buffers streamed LLM text tokens and yields complete sentences for low-latency TTS.
 
     def __init__(self) -> None:
         self._buffer = ""
 
     def feed(self, chunk: str) -> list[str]:
-        """Append a text chunk and return any completed sentences."""
+        # Append a text chunk and return any completed sentences.
         self._buffer += chunk
         parts = _SENTENCE_SPLIT_RE.split(self._buffer)
         if len(parts) <= 1:
@@ -32,14 +32,14 @@ class SentenceStreamSplitter:
         return [p.strip() for p in parts[:-1] if p.strip()]
 
     def flush(self) -> str:
-        """Return any remaining buffered text at the end of a response."""
+        # Return any remaining buffered text at the end of a response.
         rem = self._buffer.strip()
         self._buffer = ""
         return rem
 
 
 class SpeechSpeaker:
-    """Synthesizes engaging, natural speech and gates the mic during playback."""
+    # Synthesizes engaging, natural speech and gates the mic during playback.
 
     def __init__(
         self,

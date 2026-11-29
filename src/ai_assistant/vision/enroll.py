@@ -1,4 +1,4 @@
-"""CLI helper to enroll a human face into SQLite from the 720p30fps camera."""
+# CLI helper to enroll a human face into SQLite from the 720p30fps camera.
 
 import asyncio
 
@@ -17,7 +17,7 @@ async def enroll_user(
     hardware: HardwareProfile,
     samples: int = 10,
 ) -> None:
-    """Capture clear single-face frames and store normalized embeddings in SQLite."""
+    # Capture clear single-face frames and store normalized embeddings in SQLite.
     conn = await open_db(settings.db_path)
     repo = Repository(conn)
     await repo.init_schema()

@@ -1,4 +1,4 @@
-"""Unit tests for CUDA-first device resolution with CPU fallback."""
+# Unit tests for CUDA-first device resolution with CPU fallback.
 
 from ai_assistant import device
 

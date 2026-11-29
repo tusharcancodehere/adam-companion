@@ -1,4 +1,4 @@
-"""SQLite connection helper configured for concurrent WAL-mode access."""
+# SQLite connection helper configured for concurrent WAL-mode access.
 
 from pathlib import Path
 
@@ -6,7 +6,7 @@ import aiosqlite
 
 
 async def open_db(db_path: Path) -> aiosqlite.Connection:
-    """Open an async SQLite connection with WAL mode and foreign keys enabled."""
+    # Open an async SQLite connection with WAL mode and foreign keys enabled.
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = await aiosqlite.connect(db_path)
     conn.row_factory = aiosqlite.Row

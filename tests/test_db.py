@@ -1,4 +1,4 @@
-"""Unit tests for SQLite WAL repository."""
+# Unit tests for SQLite WAL repository.
 
 from pathlib import Path
 

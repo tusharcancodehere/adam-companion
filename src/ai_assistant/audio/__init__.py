@@ -1,4 +1,4 @@
-"""Audio package: faster-whisper STT listener and neural TTS speaker."""
+# Audio package: faster-whisper STT listener and neural TTS speaker.
 
 from ai_assistant.audio.listener import SpeechListener
 from ai_assistant.audio.sfx import play_cue

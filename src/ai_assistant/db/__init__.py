@@ -1,4 +1,4 @@
-"""SQLite persistence package."""
+# SQLite persistence package.
 
 from ai_assistant.db.connection import open_db
 from ai_assistant.db.repository import Repository

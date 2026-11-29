@@ -1,4 +1,4 @@
-"""Continuous microphone listener using Silero VAD and faster-whisper (CUDA -> CPU)."""
+# Continuous microphone listener using Silero VAD and faster-whisper (CUDA -> CPU).
 
 import asyncio
 import collections
@@ -15,7 +15,7 @@ from ai_assistant.device import HardwareProfile, resolve_hardware
 
 
 class SpeechListener:
-    """Captures 16 kHz mic audio, segments speech with Silero VAD, and transcribes locally."""
+    # Captures 16 kHz mic audio, segments speech with Silero VAD, and transcribes locally.
 
     SAMPLE_RATE = 16000
     CHUNK_SAMPLES = 512  # 32 ms at 16 kHz, required by Silero VAD
@@ -216,7 +216,7 @@ class SpeechListener:
             self._loop.call_soon_threadsafe(self._out_queue.put_nowait, text)
 
     def stop(self) -> None:
-        """Stop microphone capture and worker thread."""
+        # Stop microphone capture and worker thread.
         self._running = False
         if self._stream is not None:
             self._stream.stop()

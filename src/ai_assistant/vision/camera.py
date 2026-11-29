@@ -1,4 +1,4 @@
-"""Threaded 720p30fps camera capture with latest-frame buffering."""
+# Threaded 720p30fps camera capture with latest-frame buffering.
 
 import threading
 import time
@@ -8,7 +8,7 @@ import numpy as np
 
 
 class CameraStream:
-    """Continuously reads frames on a background thread so inference never stalls I/O."""
+    # Continuously reads frames on a background thread so inference never stalls I/O.
 
     def __init__(
         self,
@@ -30,7 +30,7 @@ class CameraStream:
         self._measured_fps = 0.0
 
     def start(self) -> None:
-        """Open the camera at 720p30fps and start the capture thread."""
+        # Open the camera at 720p30fps and start the capture thread.
         if self._running:
             return
 
@@ -83,13 +83,13 @@ class CameraStream:
                     self._cap = None
 
     def read(self) -> tuple[np.ndarray | None, float]:
-        """Return a copy of the latest frame and measured FPS."""
+        # Return a copy of the latest frame and measured FPS.
         with self._lock:
             frame = None if self._latest_frame is None else self._latest_frame.copy()
         return frame, self._measured_fps
 
     def stop(self) -> None:
-        """Stop the background capture thread and release the camera."""
+        # Stop the background capture thread and release the camera.
         self._running = False
         if self._thread is not None:
             self._thread.join(timeout=2.0)

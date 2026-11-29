@@ -1,4 +1,4 @@
-"""Top confidence meter HUD overlay for the 720p30fps camera feed."""
+# Top confidence meter HUD overlay for the 720p30fps camera feed.
 
 import cv2
 import numpy as np
@@ -7,7 +7,7 @@ from ai_assistant.vision.recognizer import RecognitionResult
 
 
 def _confidence_color(confidence: float) -> tuple[int, int, int]:
-    """Return BGR color: green (>=80%), amber (60-79%), red (<60%)."""
+    # Return BGR color: green (>=80%), amber (60-79%), red (<60%).
     if confidence >= 80.0:
         return (80, 220, 100)
     if confidence >= 60.0:
@@ -22,7 +22,7 @@ def draw_confidence_hud(
     device_label: str,
     model_label: str,
 ) -> np.ndarray:
-    """Render the top confidence meter bar, identity badge, and face box onto a 720p frame."""
+    # Render the top confidence meter bar, identity badge, and face box onto a 720p frame.
     canvas = frame.copy()
     h, w = canvas.shape[:2]
 
