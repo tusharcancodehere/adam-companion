@@ -1,4 +1,4 @@
-"""Unit tests for GenAIRouter key rotation and model cascade."""
+# Unit tests for GenAIRouter key rotation and model cascade.
 
 from typing import Any
 
@@ -76,3 +76,24 @@ async def test_router_cascades_to_backup_model() -> None:
     assert out == "Fallback model reply"
     assert meta["telemetry"].model_used == "m2"
     assert meta["telemetry"].fallback_count == 1
+
+
+async def test_router_quota_cooldown_is_per_model() -> None:
+    # 429 on (k1, m1) must NOT put k1 on cooldown for m2.
+    behavior = {
+        ("k1", "m1"): "429",
+        ("k2", "m1"): "429",
+        ("k1", "m2"): "k1 works on m2",
+        ("k2", "m2"): "k2 works on m2",
+    }
+    router = GenAIRouter(
+        api_keys=["k1", "k2"],
+        model_chain=["m1", "m2"],
+        client_factory=lambda k: _make_client(k, behavior),
+    )
+    meta: dict[str, Any] = {}
+    out = "".join([c async for c in router.stream_response([], "sys", telemetry_out=meta)])
+    assert out == "k1 works on m2", f"got {out!r}"
+    assert meta["telemetry"].model_used == "m2"
+    # Both k1 and k2 failed on m1, so fallback_count == 2 before m2 succeeds with k1.
+    assert meta["telemetry"].fallback_count == 2

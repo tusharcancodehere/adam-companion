@@ -1,4 +1,4 @@
-"""Resilient google-genai router with API key rotation and model cascade fallback."""
+# Resilient google-genai router with API key rotation and model cascade fallback.
 
 import time
 from collections.abc import AsyncIterator, Callable
@@ -11,22 +11,16 @@ from google.genai import errors, types
 
 @dataclass(slots=True)
 class KeySlot:
-    """Tracks health and cooldown state for one Gemini API key."""
-
+    # Tracks auth state for one Gemini API key; cooldowns are per (model, slot) in the router.
     index: int
     api_key: str
     client: Any
-    cooldown_until: float = 0.0
     invalid: bool = False
-
-    def is_healthy(self, now: float) -> bool:
-        return not self.invalid and now >= self.cooldown_until
 
 
 @dataclass(slots=True)
 class ModelTelemetry:
-    """Metadata about which model and key slot served a response."""
-
+    # Metadata about which model and key slot served a response.
     model_used: str
     key_slot: int
     latency_ms: float
@@ -34,7 +28,7 @@ class ModelTelemetry:
 
 
 def _classify_error(exc: Exception) -> str:
-    """Classify API errors into 'quota', 'auth', or 'transient'."""
+    # Classify API errors into 'quota', 'auth', or 'transient'.
     code = getattr(exc, "code", None)
     msg = str(exc).lower()
     if code in (401, 403) or "api_key_invalid" in msg or "permission" in msg:
@@ -45,7 +39,7 @@ def _classify_error(exc: Exception) -> str:
 
 
 class GenAIRouter:
-    """Streams responses from google-genai with automatic key and model failover."""
+    # Streams responses from google-genai with automatic key and model failover.
 
     def __init__(
         self,
@@ -70,7 +64,13 @@ class GenAIRouter:
         ]
         self._models = list(model_chain)
         self._cooldown_seconds = cooldown_seconds
+        # Per (model_name, slot_index) cooldown — a 429 on model A never blocks model B.
+        self._cooldowns: dict[tuple[str, int], float] = {}
         self.active_model = self._models[0]
+
+    def _slot_ok(self, model: str, slot: KeySlot, now: float) -> bool:
+        # Slot is usable when not globally invalid and not on cooldown for this specific model.
+        return not slot.invalid and now >= self._cooldowns.get((model, slot.index), 0.0)
 
     async def stream_response(
         self,
@@ -78,7 +78,7 @@ class GenAIRouter:
         system_prompt: str,
         telemetry_out: dict[str, Any] | None = None,
     ) -> AsyncIterator[str]:
-        """Yield text chunks from the first healthy (model, key) pair; fail over cleanly."""
+        # Yield text chunks from the first healthy (model, key) pair; fail over cleanly.
         if not self._slots:
             yield "No Gemini API keys are configured yet. Please add one to your dot env file."
             return
@@ -88,7 +88,7 @@ class GenAIRouter:
 
         for model in self._models:
             now = time.monotonic()
-            healthy_slots = [s for s in self._slots if s.is_healthy(now)]
+            healthy_slots = [s for s in self._slots if self._slot_ok(model, s, now)]
             if not healthy_slots:
                 continue
 
@@ -128,10 +128,13 @@ class GenAIRouter:
                     kind = _classify_error(exc)
                     print(f"[Router] {model} (key #{slot.index}) failed ({kind}): {exc}")
                     if kind == "auth":
+                        # Key is dead for all models — mark globally invalid.
                         slot.invalid = True
                     elif kind == "quota":
-                        slot.cooldown_until = time.monotonic() + self._cooldown_seconds
-                    # Continue to next healthy key, or next model if all keys fail.
+                        # Cooldown is per (model, slot) — backup models are unaffected.
+                        self._cooldowns[(model, slot.index)] = (
+                            time.monotonic() + self._cooldown_seconds
+                        )
                     continue
 
         if telemetry_out is not None:
@@ -147,49 +150,55 @@ class GenAIRouter:
 if __name__ == "__main__":
     import asyncio
 
-    class _FakeQuotaError(Exception):
-        code = 429
+    class _Err(Exception):
+        def __init__(self, code: int, msg: str) -> None:
+            super().__init__(msg)
+            self.code = code
 
-    class _FakeChunk:
+    class _Chunk:
         def __init__(self, text: str) -> None:
             self.text = text
 
-    class _FakeModels:
-        def __init__(self, should_fail: bool) -> None:
-            self._should_fail = should_fail
+    def _make_client(key: str, behavior: dict[tuple[str, str], str]):  # type: ignore[return]
+        class _Models:
+            async def generate_content_stream(self, model: str, **kwargs):
+                outcome = behavior[(key, model)]
+                if outcome.startswith("4") or outcome.startswith("5"):
+                    raise _Err(int(outcome), outcome)
 
-        async def generate_content_stream(self, **kwargs):
-            if self._should_fail:
-                raise _FakeQuotaError("429 RESOURCE_EXHAUSTED")
+                async def _gen():
+                    yield _Chunk(outcome)
 
-            async def _gen():
-                yield _FakeChunk("Backup key ")
-                yield _FakeChunk("worked cleanly.")
+                return _gen()
 
-            return _gen()
-
-    class _FakeClient:
-        def __init__(self, should_fail: bool) -> None:
-            self.aio = type("AIO", (), {"models": _FakeModels(should_fail)})()
+        return type("Client", (), {"aio": type("AIO", (), {"models": _Models()})()})()
 
     async def _self_test() -> None:
-        router = GenAIRouter(
-            api_keys=["bad-key", "good-key"],
-            model_chain=["gemini-2.5-flash", "gemini-2.5-flash-lite"],
-            client_factory=lambda k: _FakeClient(should_fail=(k == "bad-key")),
+        # Test 1: 429 on k1/m1 → k2/m1 succeeds; k1 stays usable for m2.
+        beh1 = {("k1", "m1"): "429", ("k2", "m1"): "ok-k2", ("k1", "m2"): "ok-m2"}
+        r1 = GenAIRouter(
+            api_keys=["k1", "k2"],
+            model_chain=["m1", "m2"],
+            client_factory=lambda k: _make_client(k, beh1),
         )
         meta: dict[str, Any] = {}
-        chunks = [
-            c
-            async for c in router.stream_response(
-                contents=[{"role": "user", "parts": [{"text": "Hi"}]}],
-                system_prompt="Be brief.",
-                telemetry_out=meta,
-            )
-        ]
-        assert "".join(chunks) == "Backup key worked cleanly."
+        out = "".join([c async for c in r1.stream_response([], "", telemetry_out=meta)])
+        assert out == "ok-k2", f"expected ok-k2 got {out!r}"
         assert meta["telemetry"].key_slot == 1
-        assert meta["telemetry"].fallback_count == 1
-        print("router.py self-test passed:", meta["telemetry"])
+        assert meta["telemetry"].model_used == "m1"
+
+        # Test 2: all keys on m1 hit 429 → router falls to m2 with same key.
+        beh2 = {("k1", "m1"): "429", ("k1", "m2"): "fallback-model"}
+        r2 = GenAIRouter(
+            api_keys=["k1"],
+            model_chain=["m1", "m2"],
+            client_factory=lambda k: _make_client(k, beh2),
+        )
+        meta2: dict[str, Any] = {}
+        out2 = "".join([c async for c in r2.stream_response([], "", telemetry_out=meta2)])
+        assert out2 == "fallback-model", f"expected fallback-model got {out2!r}"
+        assert meta2["telemetry"].model_used == "m2"
+
+        print("router.py self-test passed:", meta["telemetry"], meta2["telemetry"])
 
     asyncio.run(_self_test())

@@ -14,7 +14,7 @@ dependencies = [
     "nvidia-cublas-cu12>=12.4",
     "nvidia-cuda-runtime-cu12>=12.4",
     "nvidia-cudnn-cu12>=9.0",
-    "onnxruntime-gpu>=1.20.0",
+    "onnxruntime-gpu>=1.19.0,<1.21.0",
     "opencv-python>=4.10.0",
     "pydantic-settings>=2.6.0",
     "silero-vad>=5.1.2",
@@ -51,4 +51,9 @@ asyncio_mode = "auto"
 [tool.uv]
 required-environments = [
     "sys_platform == 'win32' and platform_machine == 'AMD64'",
+]
+# Force CPU onnxruntime (pulled in by insightface/kokoro-onnx) to resolve as onnxruntime-gpu.
+# This prevents the CPU provider from shadowing CUDAExecutionProvider at runtime.
+override-dependencies = [
+    "onnxruntime-gpu>=1.19.0,<1.21.0",
 ]
