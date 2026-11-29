@@ -4,6 +4,7 @@ import asyncio
 import collections
 import queue
 import threading
+from collections.abc import Callable
 
 import numpy as np
 import sounddevice as sd
@@ -31,6 +32,8 @@ class SpeechListener:
         mute_event: threading.Event,
         vad_threshold: float = 0.5,
         silence_chunks_to_end: int = 16,  # ~512 ms of silence ends an utterance cleanly
+        on_barge_in: Callable[[], None] | None = None,
+        barge_in_rms_threshold: float = 0.08,
     ) -> None:
         self._model_name = model_name
         self._hardware = hardware
@@ -39,6 +42,9 @@ class SpeechListener:
         self._mute_event = mute_event
         self._vad_threshold = vad_threshold
         self._silence_chunks_to_end = silence_chunks_to_end
+        self._on_barge_in = on_barge_in
+        self._barge_in_rms_threshold = barge_in_rms_threshold
+        self._barge_in_streak = 0
 
         self._vad = load_silero_vad()
         self._device = hardware.device
@@ -84,7 +90,17 @@ class SpeechListener:
 
     def _audio_callback(self, indata: np.ndarray, frames: int, time_info, status) -> None:
         if self._mute_event.is_set():
+            if self._on_barge_in is not None:
+                rms = float(np.sqrt(np.mean(np.square(indata[:, 0]))))
+                if rms >= self._barge_in_rms_threshold:
+                    self._barge_in_streak += 1
+                    if self._barge_in_streak >= 3:
+                        self._barge_in_streak = 0
+                        self._on_barge_in()
+                else:
+                    self._barge_in_streak = 0
             return
+        self._barge_in_streak = 0
         self._audio_q.put(indata[:, 0].copy())
 
     def _process_loop(self) -> None:

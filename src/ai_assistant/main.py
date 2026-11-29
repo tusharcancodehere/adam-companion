@@ -18,7 +18,12 @@ if _SRC_DIR not in sys.path:
 
 import cv2  # noqa: E402
 
-from ai_assistant.audio import SentenceStreamSplitter, SpeechListener, SpeechSpeaker  # noqa: E402
+from ai_assistant.audio import (  # noqa: E402
+    SentenceStreamSplitter,
+    SpeechListener,
+    SpeechSpeaker,
+    play_cue,
+)
 from ai_assistant.config import Settings  # noqa: E402
 from ai_assistant.db import Repository, open_db  # noqa: E402
 from ai_assistant.device import resolve_hardware  # noqa: E402
@@ -81,6 +86,8 @@ def _resolve_eye_state(
     is_speaking = ai_state == "speaking"
     if now < tracker.error_until:
         mood: EyeMood = "sad" if is_speaking else "surprised"
+    elif ai_state == "sleeping":
+        mood = "sleepy"
     elif ai_state == "thinking":
         mood = "thinking"
     elif is_speaking:
@@ -142,6 +149,37 @@ def _is_quit_phrase(text: str, assistant_name: str = "Adam") -> bool:
     if name:
         cleaned = re.sub(rf"\b{re.escape(name)}$", "", cleaned).strip()
     return cleaned in _QUIT_PHRASES
+
+
+_SLEEP_PHRASES = frozenset(
+    {"go to sleep", "sleep", "take a nap", "standby", "stand by", "rest now"}
+)
+_WAKE_PREFIX_RE = re.compile(r"^(?:hey|ok(?:ay)?|hi|hello|wake up)\s+")
+
+
+def _is_sleep_phrase(text: str, assistant_name: str = "Adam") -> bool:
+    cleaned = re.sub(r"[^\w\s]", "", text.lower())
+    cleaned = " ".join(cleaned.split())
+    name = assistant_name.strip().lower()
+    if name:
+        cleaned = re.sub(rf"\b{re.escape(name)}$", "", cleaned).strip()
+    return cleaned in _SLEEP_PHRASES
+
+
+def _extract_wake_command(text: str, assistant_name: str = "Adam") -> tuple[bool, str]:
+    # Return (woke_up, remaining_query) when text addresses the assistant by name or 'wake up'.
+    cleaned = " ".join(re.sub(r"[^\w\s]", " ", text.lower()).split())
+    if not cleaned:
+        return False, ""
+    name = assistant_name.strip().lower()
+    if cleaned in ("wake up", f"wake up {name}", name, f"hey {name}", f"hi {name}"):
+        return True, ""
+    m = re.match(rf"^(?:hey|ok(?:ay)?|hi|hello|wake up)?\s*{re.escape(name)}\b\s*(.*)$", cleaned)
+    if m:
+        return True, m.group(1).strip()
+    if cleaned.startswith("wake up "):
+        return True, cleaned[len("wake up ") :].strip()
+    return False, ""
 
 
 def _get_display_mode(fallback_w: int, fallback_h: int) -> tuple[int, int, int]:
@@ -234,6 +272,11 @@ async def run_assistant(settings: Settings) -> None:
         loop = asyncio.get_running_loop()
         utterance_queue: asyncio.Queue[str] = asyncio.Queue()
         mute_event = threading.Event()
+        interrupt_event = threading.Event()
+
+        def _trigger_barge_in() -> None:
+            interrupt_event.set()
+
         listener = SpeechListener(
             model_name=settings.whisper_model,
             hardware=hardware,
@@ -242,6 +285,8 @@ async def run_assistant(settings: Settings) -> None:
             mute_event=mute_event,
             vad_threshold=settings.vad_threshold,
             silence_chunks_to_end=settings.silence_chunks_to_end,
+            on_barge_in=_trigger_barge_in if settings.enable_voice_barge_in else None,
+            barge_in_rms_threshold=settings.barge_in_rms_threshold,
         )
         speaker = SpeechSpeaker(
             engine=settings.tts_engine,
@@ -269,6 +314,7 @@ async def run_assistant(settings: Settings) -> None:
             async with tts_lock:
                 if stop_event.is_set():
                     return
+                play_cue("timer", enabled=settings.enable_audio_fx)
                 eye_tracker.pending_animation = "wink"
 
                 def _on_timer_speak() -> None:
@@ -354,10 +400,14 @@ async def run_assistant(settings: Settings) -> None:
                     eyes.play_animation(anim)
 
                 eyes.step(dt=dt, idle=is_idle)
+                hint = (
+                    "[Space] Interrupt  [C] PiP  [Q] Quit"
+                    if ai_state == "speaking"
+                    else "[C] PiP  [Q] Quit"
+                )
                 status_line = (
                     f"{settings.assistant_name.upper()}  |  {latest_recognition.name} "
-                    f"({latest_recognition.confidence:.0f}%)  |  {ai_state.upper()}  "
-                    "|  [C] PiP  [Q] Quit"
+                    f"({latest_recognition.confidence:.0f}%)  |  {ai_state.upper()}  |  {hint}"
                 )
                 display = eyes.render(status_line)
 
@@ -375,6 +425,8 @@ async def run_assistant(settings: Settings) -> None:
                 if key in (ord("q"), ord("Q"), 27):
                     stop_event.set()
                     break
+                if key == ord(" ") and ai_state == "speaking":
+                    interrupt_event.set()
                 if key in (ord("c"), ord("C")):
                     show_pip = not show_pip
                 try:
@@ -398,26 +450,29 @@ async def run_assistant(settings: Settings) -> None:
 
                 active_uid = latest_recognition.user_id
                 active_name = latest_recognition.name if active_uid is not None else None
+
+                if ai_state == "sleeping":
+                    woke, rest = _extract_wake_command(user_text, settings.assistant_name)
+                    if not woke:
+                        continue
+                    ai_state = "listening"
+                    play_cue("wake", enabled=settings.enable_audio_fx)
+                    eye_tracker.pending_animation = "wink"
+                    if not rest:
+                        print(f"\n[{active_name or 'USER'}]: {user_text}")
+                        continue
+                    user_text = rest
+
                 print(f"\n[{active_name or 'USER'}]: {user_text}")
 
                 history = await repo.get_recent_messages(session_id, limit=12)
                 memories = await repo.list_memories(user_id=active_uid, limit=10)
                 await repo.save_message(session_id, "user", user_text, user_id=active_uid)
 
-                if _is_quit_phrase(user_text, settings.assistant_name):
-                    bye_reply = (
-                        f"Goodbye{f', {active_name}' if active_name else ''}! Catch you later."
-                    )
-                    print(f"[{settings.assistant_name}]: {bye_reply}")
-
-                    def _on_bye_speaking() -> None:
-                        nonlocal ai_state
-                        ai_state = "speaking"
-
-                    with contextlib.suppress(Exception):
-                        await speaker.speak(bye_reply, on_playback_start=_on_bye_speaking)
-                    stop_event.set()
-                    break
+                if _is_sleep_phrase(user_text, settings.assistant_name):
+                    play_cue("sleep", enabled=settings.enable_audio_fx)
+                    ai_state = "sleeping"
+                    continue
 
                 if _is_quit_phrase(user_text, settings.assistant_name):
                     bye_reply = (
@@ -439,6 +494,7 @@ async def run_assistant(settings: Settings) -> None:
                 meta: dict = {}
                 sentence_q: asyncio.Queue[str | None] = asyncio.Queue()
                 splitter = SentenceStreamSplitter()
+                interrupt_event.clear()
 
                 def _on_start_speaking() -> None:
                     nonlocal ai_state
@@ -446,7 +502,11 @@ async def run_assistant(settings: Settings) -> None:
 
                 async with tts_lock:
                     tts_task = asyncio.create_task(
-                        speaker.speak_stream(sentence_q, on_playback_start=_on_start_speaking)
+                        speaker.speak_stream(
+                            sentence_q,
+                            on_playback_start=_on_start_speaking,
+                            interrupt_event=interrupt_event,
+                        )
                     )
 
                     try:
@@ -460,7 +520,7 @@ async def run_assistant(settings: Settings) -> None:
                             tools=gemini_tools,
                             tool_executor=toolkit.execute,
                         ):
-                            if stop_event.is_set():
+                            if stop_event.is_set() or interrupt_event.is_set():
                                 break
                             full_reply.append(chunk)
                             print(chunk, end="", flush=True)
@@ -469,7 +529,7 @@ async def run_assistant(settings: Settings) -> None:
                         print()
 
                         tail = splitter.flush()
-                        if tail and not stop_event.is_set():
+                        if tail and not stop_event.is_set() and not interrupt_event.is_set():
                             await sentence_q.put(tail)
                         await sentence_q.put(None)
                         await tts_task
@@ -479,6 +539,7 @@ async def run_assistant(settings: Settings) -> None:
                             "offline-fallback",
                             "no-keys",
                         ):
+                            play_cue("error", enabled=settings.enable_audio_fx)
                             eye_tracker.error_until = time.perf_counter() + 2.8
                             eye_tracker.pending_animation = "startle"
                     except asyncio.CancelledError:
@@ -489,9 +550,11 @@ async def run_assistant(settings: Settings) -> None:
                         tts_task.cancel()
                         await asyncio.gather(tts_task, return_exceptions=True)
                         print(f"[Voice] Turn error: {exc}")
+                        play_cue("error", enabled=settings.enable_audio_fx)
                         eye_tracker.error_until = time.perf_counter() + 2.8
                         eye_tracker.pending_animation = "shake"
                     finally:
+                        interrupt_event.clear()
                         ai_state = "listening"
 
                 telemetry = meta.get("telemetry")

@@ -93,22 +93,26 @@ class SpeechSpeaker:
         self,
         sentences: asyncio.Queue[str | None],
         on_playback_start: Callable[[], None] | None = None,
+        interrupt_event: threading.Event | None = None,
     ) -> None:
         # Pipeline synthesis & playback over a single OutputStream so sentences flow with zero gap.
         pcm_q: asyncio.Queue[tuple[np.ndarray, int] | None] = asyncio.Queue(maxsize=4)
         abort_play = threading.Event()
 
+        def _is_aborted() -> bool:
+            return abort_play.is_set() or (interrupt_event is not None and interrupt_event.is_set())
+
         async def _synth_worker() -> None:
             try:
-                while True:
+                while not _is_aborted():
                     sentence = await sentences.get()
-                    if sentence is None:
+                    if sentence is None or _is_aborted():
                         break
                     clean = sentence.strip()
                     if not clean:
                         continue
                     pcm = await self._synthesize(clean)
-                    if pcm is not None:
+                    if pcm is not None and not _is_aborted():
                         await pcm_q.put(pcm)
             except asyncio.CancelledError:
                 return
@@ -119,10 +123,10 @@ class SpeechSpeaker:
             stream_sr = 0
             started = False
             try:
-                while not abort_play.is_set():
+                while not _is_aborted():
                     fut = asyncio.run_coroutine_threadsafe(pcm_q.get(), loop)
                     item = fut.result()
-                    if item is None or abort_play.is_set():
+                    if item is None or _is_aborted():
                         break
                     samples, sr = item
                     if samples.ndim == 2:
@@ -138,7 +142,13 @@ class SpeechSpeaker:
                         started = True
                         if on_playback_start is not None:
                             loop.call_soon_threadsafe(on_playback_start)
-                    stream.write(np.ascontiguousarray(samples, dtype=np.float32).reshape(-1, 1))
+                    # Write in ~100ms chunks so barge-in / Space interrupt stops promptly.
+                    mono = np.ascontiguousarray(samples, dtype=np.float32).reshape(-1, 1)
+                    chunk_sz = max(1024, sr // 10)
+                    for i in range(0, len(mono), chunk_sz):
+                        if _is_aborted():
+                            break
+                        stream.write(mono[i : i + chunk_sz])
             finally:
                 if stream is not None:
                     stream.stop()

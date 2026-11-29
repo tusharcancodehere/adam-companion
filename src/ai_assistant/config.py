@@ -46,6 +46,9 @@ class Settings(BaseSettings):
     tts_engine: Literal["kokoro", "edge"] = "kokoro"
     tts_voice: str = "am_michael"
     edge_tts_voice: str = "en-US-AndrewMultilingualNeural"
+    enable_audio_fx: bool = True
+    enable_voice_barge_in: bool = True
+    barge_in_rms_threshold: float = 0.08
 
     # SQLite database path
     db_path: Path = Path("data/assistant.db")
