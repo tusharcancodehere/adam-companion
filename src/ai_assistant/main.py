@@ -7,6 +7,7 @@ import sys
 import threading
 import time
 import warnings
+from dataclasses import dataclass
 from pathlib import Path
 
 # Allow running `python src/ai_assistant/main.py` directly without `-m`
@@ -23,6 +24,8 @@ from ai_assistant.device import resolve_hardware  # noqa: E402
 from ai_assistant.llm import GenAIRouter, build_system_prompt, format_contents  # noqa: E402
 from ai_assistant.vision import (  # noqa: E402
     CameraStream,
+    EyeAnimation,
+    EyeMood,
     FaceMatcher,
     FaceRecognizer,
     RecognitionResult,
@@ -33,6 +36,72 @@ from ai_assistant.vision.enroll import enroll_user  # noqa: E402
 
 # Suppress noisy upstream deprecation warnings from torch.jit and insightface/skimage
 warnings.filterwarnings("ignore", category=FutureWarning)
+
+
+@dataclass(slots=True)
+class _EyeTransitionState:
+    prev_rec_status: str = "no_face"
+    prev_user_id: int | None = None
+    no_face_since: float | None = None
+    greet_until: float = 0.0
+    error_until: float = 0.0
+    pending_animation: EyeAnimation | None = None
+
+
+def _resolve_eye_state(
+    ai_state: str,
+    recognition: RecognitionResult,
+    now: float,
+    tracker: _EyeTransitionState,
+    greet_duration: float = 1.6,
+    sleepy_after_seconds: float = 20.0,
+) -> tuple[EyeMood, EyeAnimation | None, bool, bool]:
+    # Pure, unit-testable mapping from AI & face-recognition states to RoboEyes controls
+    anim: EyeAnimation | None = tracker.pending_animation
+    tracker.pending_animation = None
+
+    if recognition.status == "locked" and (
+        tracker.prev_rec_status != "locked" or tracker.prev_user_id != recognition.user_id
+    ):
+        tracker.greet_until = now + greet_duration
+        if anim is None:
+            anim = "wink"
+
+    if recognition.status == "no_face":
+        if tracker.no_face_since is None:
+            tracker.no_face_since = now
+    else:
+        tracker.no_face_since = None
+
+    tracker.prev_rec_status = recognition.status
+    tracker.prev_user_id = recognition.user_id
+
+    is_speaking = ai_state == "speaking"
+    if now < tracker.error_until:
+        mood: EyeMood = "sad" if is_speaking else "surprised"
+    elif ai_state == "thinking":
+        mood = "thinking"
+    elif is_speaking:
+        mood = "happy"
+    elif now < tracker.greet_until:
+        mood = "excited"
+    elif recognition.status == "locked":
+        mood = "curious"
+    elif recognition.status == "verifying":
+        mood = "scanning"
+    elif recognition.status == "unknown":
+        mood = "skeptical"
+    elif (
+        recognition.status == "no_face"
+        and tracker.no_face_since is not None
+        and (now - tracker.no_face_since) >= sleepy_after_seconds
+    ):
+        mood = "sleepy"
+    else:
+        mood = "default"
+
+    is_listening = ai_state == "listening" and mood != "sleepy"
+    return mood, anim, is_speaking, is_listening
 
 
 def _get_display_mode(fallback_w: int, fallback_h: int) -> tuple[int, int, int]:
@@ -134,6 +203,7 @@ async def run_assistant(settings: Settings) -> None:
         status="no_face", user_id=None, name="NO FACE", confidence=0.0
     )
     ai_state = "listening"  # listening | thinking | speaking
+    eye_tracker = _EyeTransitionState()
 
     win_name = settings.assistant_name
     cv2.namedWindow(win_name, cv2.WINDOW_NORMAL)
@@ -185,14 +255,14 @@ async def run_assistant(settings: Settings) -> None:
                 ny = ((y1 + y2) * 0.5 / settings.camera_height) * 2.0 - 1.0
                 eyes.set_gaze(nx, ny)
 
-            if ai_state == "thinking":
-                eyes.set_mood("thinking")
-            elif ai_state == "speaking":
-                eyes.set_mood("happy")
-            elif latest_recognition.status == "locked":
-                eyes.set_mood("curious")
-            else:
-                eyes.set_mood("default")
+            mood, anim, is_speaking, is_listening = _resolve_eye_state(
+                ai_state, latest_recognition, now, eye_tracker
+            )
+            eyes.set_mood(mood)
+            eyes.set_speaking(is_speaking)
+            eyes.set_listening(is_listening)
+            if anim is not None:
+                eyes.play_animation(anim)
 
             eyes.step(dt=dt, idle=is_idle)
             status_line = (
@@ -202,7 +272,7 @@ async def run_assistant(settings: Settings) -> None:
             )
             display = eyes.render(status_line)
 
-            if show_pip:
+            if show_pip and disp_w >= 352 and disp_h >= 212:
                 frame, fps = cam.read()
                 if frame is not None:
                     hud = draw_confidence_hud(
@@ -213,11 +283,18 @@ async def run_assistant(settings: Settings) -> None:
 
             cv2.imshow(win_name, display)
             key = cv2.waitKey(1) & 0xFF
-            if key in (ord("q"), 27):
+            if key in (ord("q"), ord("Q"), 27):
                 stop_event.set()
                 break
-            if key == ord("c"):
+            if key in (ord("c"), ord("C")):
                 show_pip = not show_pip
+            try:
+                if cv2.getWindowProperty(win_name, cv2.WND_PROP_VISIBLE) < 1:
+                    stop_event.set()
+                    break
+            except cv2.error:
+                stop_event.set()
+                break
 
             elapsed = time.perf_counter() - now
             await asyncio.sleep(max(0.001, frame_budget - elapsed))
@@ -252,10 +329,23 @@ async def run_assistant(settings: Settings) -> None:
                     print(chunk, end="", flush=True)
                 print()
 
+                telemetry = meta.get("telemetry")
+                if telemetry is None or telemetry.model_used == "offline-fallback":
+                    eye_tracker.error_until = time.perf_counter() + 2.8
+                    eye_tracker.pending_animation = "startle"
+
                 reply_text = "".join(full_reply).strip()
                 if reply_text:
-                    ai_state = "speaking"
-                    await speaker.speak(reply_text)
+
+                    def _on_start_speaking() -> None:
+                        nonlocal ai_state
+                        ai_state = "speaking"
+
+                    await speaker.speak(reply_text, on_playback_start=_on_start_speaking)
+            except Exception as exc:
+                print(f"[Voice] Turn error: {exc}")
+                eye_tracker.error_until = time.perf_counter() + 2.8
+                eye_tracker.pending_animation = "shake"
             finally:
                 ai_state = "listening"
             telemetry = meta.get("telemetry")
@@ -275,11 +365,20 @@ async def run_assistant(settings: Settings) -> None:
         await asyncio.gather(recognition_loop(), render_loop(), voice_loop())
     finally:
         stop_event.set()
-        listener.stop()
-        cam.stop()
-        cv2.destroyAllWindows()
-        await repo.end_session(session_id)
-        await conn.close()
+        with contextlib.suppress(Exception):
+            import sounddevice as sd
+
+            sd.stop()
+        with contextlib.suppress(Exception):
+            cv2.destroyAllWindows()
+        with contextlib.suppress(Exception):
+            listener.stop()
+        with contextlib.suppress(Exception):
+            cam.stop()
+        with contextlib.suppress(Exception):
+            await repo.end_session(session_id)
+        with contextlib.suppress(Exception):
+            await conn.close()
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -312,10 +411,16 @@ def main(argv: list[str] | None = None) -> None:
 
 
 if __name__ == "__main__":
-    import sys
-
     if "--self-test" in sys.argv:
         assert build_parser().parse_args([]).command is None
+        tr = _EyeTransitionState()
+        rec_locked = RecognitionResult(
+            status="locked", user_id=1, name="Alice", confidence=95.0, bbox=(100, 100, 300, 300)
+        )
+        m, anim, spk, lst = _resolve_eye_state("listening", rec_locked, 1.0, tr)
+        assert (m, anim, spk, lst) == ("excited", "wink", False, True)
+        m2, anim2, spk2, lst2 = _resolve_eye_state("speaking", rec_locked, 3.0, tr)
+        assert (m2, anim2, spk2, lst2) == ("happy", None, True, False)
         print("main.py self-test passed.")
     else:
         main()

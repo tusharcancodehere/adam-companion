@@ -4,6 +4,7 @@ import asyncio
 import io
 import re
 import threading
+from collections.abc import Callable
 from pathlib import Path
 from typing import Literal
 
@@ -60,8 +61,12 @@ class SpeechSpeaker:
 
             self._kokoro = Kokoro(str(kokoro_model_path), str(kokoro_voices_path))
 
-    async def speak(self, text: str) -> None:
-        """Speak one sentence or utterance, muting the listener during playback."""
+    async def speak(
+        self,
+        text: str,
+        on_playback_start: Callable[[], None] | None = None,
+    ) -> None:
+        # Synthesize first; trigger on_playback_start only when audio actually begins playing
         clean = text.strip()
         if not clean:
             return
@@ -71,6 +76,8 @@ class SpeechSpeaker:
             pcm = await self._synthesize(clean)
             if pcm is not None:
                 samples, sample_rate = pcm
+                if on_playback_start is not None:
+                    on_playback_start()
                 await asyncio.to_thread(self._play_blocking, samples, sample_rate)
         finally:
             self._mute_event.clear()
