@@ -150,9 +150,13 @@ class JarvisToolkit:
         self,
         settings: Settings,
         on_timer_done: Callable[[str], Awaitable[None]] | None = None,
+        repo: Any | None = None,
+        get_active_user_id: Callable[[], int | None] | None = None,
     ) -> None:
         self._settings = settings
         self._on_timer_done = on_timer_done
+        self._repo = repo
+        self._get_active_user_id = get_active_user_id
         self._timers: set[asyncio.Task[None]] = set()
 
     def gemini_tools(self) -> list[types.Tool]:
@@ -238,6 +242,43 @@ class JarvisToolkit:
                     ),
                 )
             )
+        if self._repo is not None:
+            decls.extend(
+                [
+                    types.FunctionDeclaration(
+                        name="remember_fact",
+                        description="Save an important user fact or preference long-term.",
+                        parameters=types.Schema(
+                            type=types.Type.OBJECT,
+                            properties={
+                                "fact": types.Schema(
+                                    type=types.Type.STRING,
+                                    description="Short factual note to remember across sessions",
+                                )
+                            },
+                            required=["fact"],
+                        ),
+                    ),
+                    types.FunctionDeclaration(
+                        name="recall_facts",
+                        description="List saved long-term facts about the current user.",
+                    ),
+                    types.FunctionDeclaration(
+                        name="forget_fact",
+                        description="Delete saved long-term facts matching a keyword.",
+                        parameters=types.Schema(
+                            type=types.Type.OBJECT,
+                            properties={
+                                "keyword": types.Schema(
+                                    type=types.Type.STRING,
+                                    description="Keyword to match facts to forget",
+                                )
+                            },
+                            required=["keyword"],
+                        ),
+                    ),
+                ]
+            )
         return [types.Tool(function_declarations=decls)]
 
     async def execute(self, name: str, args: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -249,6 +290,9 @@ class JarvisToolkit:
             "set_timer": self._set_timer,
             "open_url": self._open_url,
             "open_application": self._open_application,
+            "remember_fact": self._remember_fact,
+            "recall_facts": self._recall_facts,
+            "forget_fact": self._forget_fact,
         }
         handler = handlers.get(name)
         if handler is None:
@@ -327,6 +371,33 @@ class JarvisToolkit:
             return {"ok": True, "app": key, "target": target}
         except OSError as exc:
             return {"ok": False, "error": f"Could not launch {key}: {exc}"}
+
+    def _active_uid(self) -> int | None:
+        return self._get_active_user_id() if self._get_active_user_id is not None else None
+
+    async def _remember_fact(self, params: dict[str, Any]) -> dict[str, Any]:
+        if self._repo is None:
+            return {"ok": False, "error": "Long-term memory store is not configured."}
+        fact = str(params.get("fact", "")).strip()
+        if not fact:
+            return {"ok": False, "error": "Fact cannot be empty."}
+        mem_id = await self._repo.save_memory(fact, user_id=self._active_uid())
+        return {"ok": True, "id": mem_id, "fact": fact}
+
+    async def _recall_facts(self, _: dict[str, Any]) -> dict[str, Any]:
+        if self._repo is None:
+            return {"ok": False, "error": "Long-term memory store is not configured."}
+        facts = await self._repo.list_memories(user_id=self._active_uid(), limit=12)
+        return {"ok": True, "facts": facts}
+
+    async def _forget_fact(self, params: dict[str, Any]) -> dict[str, Any]:
+        if self._repo is None:
+            return {"ok": False, "error": "Long-term memory store is not configured."}
+        kw = str(params.get("keyword", "")).strip()
+        if not kw:
+            return {"ok": False, "error": "Keyword cannot be empty."}
+        deleted = await self._repo.forget_memory(kw, user_id=self._active_uid())
+        return {"ok": True, "deleted": deleted}
 
     def cancel_timers(self) -> None:
         for t in list(self._timers):

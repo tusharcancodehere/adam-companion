@@ -75,3 +75,25 @@ async def test_web_search_falls_back_to_html_results(monkeypatch) -> None:
     assert res["ok"] is True
     assert "Latest AI News" in res["summary"]
     assert "CUDA tools surge" in res["summary"]
+
+
+async def test_toolkit_memory_tools(tmp_path) -> None:
+    from ai_assistant.db import Repository, open_db
+
+    conn = await open_db(tmp_path / "tk_mem.db")
+    try:
+        repo = Repository(conn)
+        await repo.init_schema()
+        uid = await repo.get_or_create_user("Tushar")
+        tk = JarvisToolkit(
+            Settings(_env_file=None),
+            repo=repo,
+            get_active_user_id=lambda: uid,
+        )
+        assert (await tk.execute("remember_fact", {"fact": "Likes green tea"}))["ok"] is True
+        recalled = await tk.execute("recall_facts")
+        assert recalled["ok"] is True and recalled["facts"] == ["Likes green tea"]
+        forgot = await tk.execute("forget_fact", {"keyword": "green tea"})
+        assert forgot["ok"] is True and forgot["deleted"] == 1
+    finally:
+        await conn.close()

@@ -57,3 +57,25 @@ async def test_repository_rejects_blank_user_and_zero_embedding(tmp_path: Path) 
             await repo.add_face_embedding(uid, np.zeros(512, dtype=np.float32))
     finally:
         await conn.close()
+
+
+async def test_repository_long_term_memories(tmp_path: Path) -> None:
+    conn = await open_db(tmp_path / "memories.db")
+    try:
+        repo = Repository(conn)
+        await repo.init_schema()
+        uid = await repo.get_or_create_user("Tushar")
+
+        id1 = await repo.save_memory("Prefers dark theme", user_id=uid)
+        id2 = await repo.save_memory("prefers dark theme", user_id=uid)
+        assert id1 == id2  # case-insensitive deduplication
+
+        await repo.save_memory("Works on Adam AI", user_id=uid)
+        facts = await repo.list_memories(user_id=uid)
+        assert facts == ["Works on Adam AI", "Prefers dark theme"]
+
+        deleted = await repo.forget_memory("dark theme", user_id=uid)
+        assert deleted == 1
+        assert await repo.list_memories(user_id=uid) == ["Works on Adam AI"]
+    finally:
+        await conn.close()

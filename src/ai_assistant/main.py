@@ -280,7 +280,12 @@ async def run_assistant(settings: Settings) -> None:
                 finally:
                     ai_state = "listening"
 
-        toolkit = JarvisToolkit(settings, on_timer_done=_on_timer_done)
+        toolkit = JarvisToolkit(
+            settings,
+            on_timer_done=_on_timer_done,
+            repo=repo,
+            get_active_user_id=lambda: latest_recognition.user_id,
+        )
         gemini_tools = toolkit.gemini_tools()
 
         win_name = settings.assistant_name
@@ -394,6 +399,7 @@ async def run_assistant(settings: Settings) -> None:
                 print(f"\n[{active_name or 'USER'}]: {user_text}")
 
                 history = await repo.get_recent_messages(session_id, limit=12)
+                memories = await repo.list_memories(user_id=active_uid, limit=10)
                 await repo.save_message(session_id, "user", user_text, user_id=active_uid)
 
                 if _is_quit_phrase(user_text, settings.assistant_name):
@@ -445,7 +451,9 @@ async def run_assistant(settings: Settings) -> None:
                         print(f"[{settings.assistant_name}]: ", end="", flush=True)
                         async for chunk in router.stream_response(
                             format_contents(history, user_text),
-                            build_system_prompt(active_name, settings.assistant_name),
+                            build_system_prompt(
+                                active_name, settings.assistant_name, memories=memories
+                            ),
                             telemetry_out=meta,
                             tools=gemini_tools,
                             tool_executor=toolkit.execute,

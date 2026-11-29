@@ -1,6 +1,7 @@
 """Repository for users, face embeddings, sessions, recognition events, and messages."""
 
 from datetime import UTC, datetime
+from typing import Any
 
 import aiosqlite
 import numpy as np
@@ -57,6 +58,13 @@ class Repository:
                 model_used TEXT,
                 key_slot INTEGER,
                 latency_ms REAL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS user_memories (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+                fact TEXT NOT NULL,
                 created_at TEXT NOT NULL
             );
             """
@@ -176,6 +184,65 @@ class Repository:
                 rows.append({"role": str(row["role"]), "content": str(row["content"])})
         rows.reverse()
         return rows
+
+    async def save_memory(self, fact: str, user_id: int | None = None) -> int:
+        # Persist a long-term user fact, deduplicating case-insensitively.
+        clean = " ".join(fact.strip().split())
+        if not clean:
+            raise ValueError("Memory fact cannot be blank.")
+        if user_id is None:
+            q = "SELECT id FROM user_memories WHERE user_id IS NULL AND LOWER(fact) = LOWER(?)"
+            params: tuple[Any, ...] = (clean,)
+        else:
+            q = "SELECT id FROM user_memories WHERE user_id = ? AND LOWER(fact) = LOWER(?)"
+            params = (user_id, clean)
+        async with self._conn.execute(q, params) as cur:
+            existing = await cur.fetchone()
+            if existing is not None:
+                return int(existing["id"])
+
+        cur = await self._conn.execute(
+            "INSERT INTO user_memories (user_id, fact, created_at) VALUES (?, ?, ?)",
+            (user_id, clean, _utc_now()),
+        )
+        await self._conn.commit()
+        return int(cur.lastrowid)
+
+    async def list_memories(self, user_id: int | None = None, limit: int = 12) -> list[str]:
+        # Return long-term facts for the active user (plus global facts), newest first.
+        if user_id is None:
+            query = "SELECT fact FROM user_memories WHERE user_id IS NULL ORDER BY id DESC LIMIT ?"
+            params: tuple[Any, ...] = (limit,)
+        else:
+            query = (
+                "SELECT fact FROM user_memories "
+                "WHERE user_id = ? OR user_id IS NULL ORDER BY id DESC LIMIT ?"
+            )
+            params = (user_id, limit)
+        facts: list[str] = []
+        async with self._conn.execute(query, params) as cur:
+            async for row in cur:
+                facts.append(str(row["fact"]))
+        return facts
+
+    async def forget_memory(self, keyword: str, user_id: int | None = None) -> int:
+        # Remove stored facts matching keyword; returns number of rows deleted.
+        clean = keyword.strip()
+        if not clean:
+            return 0
+        pattern = f"%{clean}%"
+        if user_id is None:
+            cur = await self._conn.execute(
+                "DELETE FROM user_memories WHERE user_id IS NULL AND fact LIKE ?",
+                (pattern,),
+            )
+        else:
+            cur = await self._conn.execute(
+                "DELETE FROM user_memories WHERE (user_id = ? OR user_id IS NULL) AND fact LIKE ?",
+                (user_id, pattern),
+            )
+        await self._conn.commit()
+        return int(cur.rowcount or 0)
 
 
 if __name__ == "__main__":
