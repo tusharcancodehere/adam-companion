@@ -147,9 +147,11 @@ class SpeechSpeaker:
         self._mute_event.set()
         loop = asyncio.get_running_loop()
         synth_task = asyncio.create_task(_synth_worker())
+        clean_exit = False
         try:
             await asyncio.to_thread(_play_worker, loop)
             await synth_task
+            clean_exit = True
         except asyncio.CancelledError:
             abort_play.set()
             raise
@@ -163,6 +165,9 @@ class SpeechSpeaker:
                 except asyncio.QueueEmpty:
                     break
             await asyncio.gather(synth_task, return_exceptions=True)
+            if clean_exit:
+                # Brief post-playback tail guard so speaker room echo isn't captured as speech.
+                await asyncio.sleep(0.18)
             self._mute_event.clear()
 
     async def _synthesize(self, text: str) -> tuple[np.ndarray, int] | None:

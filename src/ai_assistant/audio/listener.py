@@ -1,6 +1,7 @@
 """Continuous microphone listener using Silero VAD and faster-whisper (CUDA -> CPU)."""
 
 import asyncio
+import collections
 import queue
 import threading
 
@@ -17,6 +18,8 @@ class SpeechListener:
 
     SAMPLE_RATE = 16000
     CHUNK_SAMPLES = 512  # 32 ms at 16 kHz, required by Silero VAD
+    PRE_ROLL_CHUNKS = 6  # ~192 ms pre-speech ring buffer so first syllables aren't clipped
+    MIN_VOICED_CHUNKS = 5  # ~160 ms of actual voiced audio required (ignores clicks/pops)
     MAX_SPEECH_CHUNKS = int(30.0 * SAMPLE_RATE / CHUNK_SAMPLES)  # 30s hard cap per utterance
 
     def __init__(
@@ -27,7 +30,7 @@ class SpeechListener:
         loop: asyncio.AbstractEventLoop,
         mute_event: threading.Event,
         vad_threshold: float = 0.5,
-        silence_chunks_to_end: int = 10,  # ~320 ms of silence ends an utterance snappily
+        silence_chunks_to_end: int = 16,  # ~512 ms of silence ends an utterance cleanly
     ) -> None:
         self._model_name = model_name
         self._hardware = hardware
@@ -87,21 +90,28 @@ class SpeechListener:
     def _process_loop(self) -> None:
         import torch
 
+        pre_roll: collections.deque[np.ndarray] = collections.deque(maxlen=self.PRE_ROLL_CHUNKS)
         speech_buffer: list[np.ndarray] = []
         in_speech = False
         silence_count = 0
+        voiced_count = 0
 
         def _reset_vad() -> None:
             if hasattr(self._vad, "reset_states"):
                 self._vad.reset_states()
 
         def _flush_speech() -> None:
-            nonlocal in_speech, silence_count
-            audio = np.concatenate(speech_buffer)
+            nonlocal in_speech, silence_count, voiced_count
+            has_enough_speech = voiced_count >= self.MIN_VOICED_CHUNKS
+            audio = np.concatenate(speech_buffer) if has_enough_speech and speech_buffer else None
             speech_buffer.clear()
+            pre_roll.clear()
             in_speech = False
             silence_count = 0
+            voiced_count = 0
             _reset_vad()
+            if audio is None:
+                return
             try:
                 self._transcribe_and_emit(audio)
             except Exception as exc:
@@ -114,10 +124,12 @@ class SpeechListener:
                 continue
 
             if self._mute_event.is_set():
-                if speech_buffer or in_speech:
+                if speech_buffer or in_speech or pre_roll:
                     speech_buffer.clear()
+                    pre_roll.clear()
                     in_speech = False
                     silence_count = 0
+                    voiced_count = 0
                     _reset_vad()
                 continue
 
@@ -132,8 +144,12 @@ class SpeechListener:
                 continue
 
             if prob >= self._vad_threshold:
-                in_speech = True
+                if not in_speech:
+                    speech_buffer.extend(pre_roll)
+                    pre_roll.clear()
+                    in_speech = True
                 silence_count = 0
+                voiced_count += 1
                 speech_buffer.append(chunk)
                 if len(speech_buffer) >= self.MAX_SPEECH_CHUNKS:
                     _flush_speech()
@@ -145,13 +161,21 @@ class SpeechListener:
                     or len(speech_buffer) >= self.MAX_SPEECH_CHUNKS
                 ):
                     _flush_speech()
+            else:
+                pre_roll.append(chunk)
 
     def _run_whisper(self, audio: np.ndarray) -> str:
+        # Pad with 100ms silence on both ends so Whisper doesn't clip edge phonemes.
+        pad = np.zeros(int(self.SAMPLE_RATE * 0.1), dtype=np.float32)
+        padded = np.concatenate([pad, audio, pad])
         segments, _ = self._whisper.transcribe(
-            audio,
-            beam_size=1,
+            padded,
+            beam_size=3,
             vad_filter=False,
             language="en",
+            condition_on_previous_text=False,
+            no_speech_threshold=0.6,
+            log_prob_threshold=-1.0,
         )
         return " ".join(seg.text.strip() for seg in segments).strip()
 
