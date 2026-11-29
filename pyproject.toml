@@ -1,6 +1,6 @@
 [project]
-name = "ai-assistant"
-version = "0.1.0"
+name = "adam-companion"
+version = "0.1.0b1"
 description = "Local CUDA-first face recognition and voice AI assistant using faster-whisper, neural TTS, SQLite, and google-genai."
 requires-python = ">=3.12,<3.13"
 dependencies = [
