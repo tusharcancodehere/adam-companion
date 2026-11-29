@@ -41,6 +41,8 @@ class Settings(BaseSettings):
 
     # Audio & speech settings
     whisper_model: str = "small.en"
+    vad_threshold: float = 0.5
+    silence_chunks_to_end: int = 16  # 16 * 32ms = ~512ms silence ends an utterance
     tts_engine: Literal["kokoro", "edge"] = "kokoro"
     tts_voice: str = "am_michael"
     edge_tts_voice: str = "en-US-AndrewMultilingualNeural"

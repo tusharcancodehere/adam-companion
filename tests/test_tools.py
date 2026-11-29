@@ -48,3 +48,30 @@ async def test_toolkit_timer_fires_callback() -> None:
     assert res["ok"] is True
     await asyncio.sleep(1.15)
     assert fired == ["tea"]
+
+
+async def test_web_search_falls_back_to_html_results(monkeypatch) -> None:
+    import io
+    import urllib.request
+
+    class _Resp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self.close()
+
+    def _fake_urlopen(req, timeout=4.0):
+        if "api.duckduckgo.com" in req.full_url:
+            return _Resp(b'{"AbstractText": "", "Answer": "", "RelatedTopics": []}')
+        return _Resp(
+            b'<a class="result__a">Latest AI News</a>'
+            b'<a class="result__snippet">Open-source local models &amp; CUDA tools surge.</a>'
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+    tk = JarvisToolkit(Settings(_env_file=None))
+    res = await tk.execute("web_search", {"query": "latest AI news"})
+    assert res["ok"] is True
+    assert "Latest AI News" in res["summary"]
+    assert "CUDA tools surge" in res["summary"]

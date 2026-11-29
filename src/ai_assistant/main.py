@@ -240,6 +240,8 @@ async def run_assistant(settings: Settings) -> None:
             out_queue=utterance_queue,
             loop=loop,
             mute_event=mute_event,
+            vad_threshold=settings.vad_threshold,
+            silence_chunks_to_end=settings.silence_chunks_to_end,
         )
         speaker = SpeechSpeaker(
             engine=settings.tts_engine,

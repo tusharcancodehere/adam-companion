@@ -2,8 +2,10 @@
 
 import asyncio
 import ctypes
+import html
 import json
 import os
+import re
 import shutil
 import subprocess
 import urllib.parse
@@ -93,11 +95,23 @@ def _read_gpu_status() -> dict[str, Any] | None:
     }
 
 
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_DDG_SNIPPET_RE = re.compile(
+    r'class="result__snippet"[^>]*>(.*?)</a>|class="result__a"[^>]*>(.*?)</a>',
+    re.DOTALL,
+)
+
+
+def _clean_html(raw: str) -> str:
+    return " ".join(html.unescape(_HTML_TAG_RE.sub(" ", raw)).split())
+
+
 def _fetch_ddg_summary(query: str) -> dict[str, Any]:
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
     url = "https://api.duckduckgo.com/?" + urllib.parse.urlencode(
         {"q": query, "format": "json", "no_html": "1", "skip_disambig": "1"}
     )
-    req = urllib.request.Request(url, headers={"User-Agent": "AdamAssistant/1.0"})
+    req = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(req, timeout=4.0) as resp:
         data = json.loads(resp.read().decode("utf-8", errors="replace"))
     snippets: list[str] = []
@@ -108,9 +122,23 @@ def _fetch_ddg_summary(query: str) -> dict[str, Any]:
     for topic in data.get("RelatedTopics", [])[:3]:
         if isinstance(topic, dict) and topic.get("Text"):
             snippets.append(str(topic["Text"]))
+
+    # Fall back to DuckDuckGo HTML results for current news/events where Instant Answer is empty.
+    if not snippets:
+        html_url = "https://html.duckduckgo.com/html/?" + urllib.parse.urlencode({"q": query})
+        html_req = urllib.request.Request(html_url, headers=headers)
+        with urllib.request.urlopen(html_req, timeout=5.0) as resp:
+            page = resp.read().decode("utf-8", errors="replace")
+        for m in _DDG_SNIPPET_RE.finditer(page):
+            txt = _clean_html(m.group(1) or m.group(2) or "")
+            if txt:
+                snippets.append(txt)
+            if len(snippets) >= 4:
+                break
+
     return {
         "query": query,
-        "summary": " | ".join(snippets) if snippets else "No instant summary found.",
+        "summary": " | ".join(snippets) if snippets else "No web results found.",
         "source": data.get("AbstractURL") or "",
     }
 
