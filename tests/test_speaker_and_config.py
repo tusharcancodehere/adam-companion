@@ -6,6 +6,7 @@ import numpy as np
 
 from ai_assistant.audio.speaker import SpeechSpeaker
 from ai_assistant.config import Settings
+from ai_assistant.main import _is_quit_phrase
 
 
 def test_settings_invalid_eye_color_falls_back_cleanly() -> None:
@@ -52,3 +53,16 @@ async def test_speak_stream_does_not_deadlock_when_playback_fails(monkeypatch) -
         await asyncio.wait_for(speaker.speak_stream(q), timeout=2.0)
     except RuntimeError as exc:
         assert "disconnected" in str(exc)
+
+
+def test_is_quit_phrase_matches_farewells_and_ignores_sentences() -> None:
+    for phrase in ("ok bye", "Okay, bye Adam!", "Bye Adam.", "goodbye", "See you later", "quit"):
+        assert _is_quit_phrase(phrase, "Adam") is True
+
+    for non_quit in (
+        "Tell me what goodbye means",
+        "I am going to say bye to my friend later",
+        "Do not exit yet",
+        "",
+    ):
+        assert _is_quit_phrase(non_quit, "Adam") is False

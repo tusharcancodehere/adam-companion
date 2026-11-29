@@ -3,6 +3,7 @@ import argparse
 import asyncio
 import contextlib
 import ctypes
+import re
 import sys
 import threading
 import time
@@ -102,6 +103,44 @@ def _resolve_eye_state(
 
     is_listening = ai_state == "listening" and mood != "sleepy"
     return mood, anim, is_speaking, is_listening
+
+
+_QUIT_PHRASES = frozenset(
+    {
+        "bye",
+        "bye bye",
+        "byebye",
+        "goodbye",
+        "good bye",
+        "goodnight",
+        "good night",
+        "see you",
+        "see ya",
+        "see you later",
+        "talk to you later",
+        "quit",
+        "exit",
+        "shut down",
+        "shutdown",
+        "stop listening",
+    }
+)
+_QUIT_PREFIX_RE = re.compile(r"^(?:ok(?:ay)?|hey|alright|well)\s+")
+
+
+def _is_quit_phrase(text: str, assistant_name: str = "Adam") -> bool:
+    # Match short spoken farewell/exit commands while ignoring normal sentences.
+    cleaned = re.sub(r"[^\w\s]", "", text.lower())
+    cleaned = " ".join(cleaned.split())
+    if not cleaned:
+        return False
+    name = assistant_name.strip().lower()
+    if name:
+        cleaned = re.sub(rf"\b{re.escape(name)}$", "", cleaned).strip()
+    cleaned = _QUIT_PREFIX_RE.sub("", cleaned).strip()
+    if name:
+        cleaned = re.sub(rf"\b{re.escape(name)}$", "", cleaned).strip()
+    return cleaned in _QUIT_PHRASES
 
 
 def _get_display_mode(fallback_w: int, fallback_h: int) -> tuple[int, int, int]:
@@ -328,6 +367,21 @@ async def run_assistant(settings: Settings) -> None:
 
                 history = await repo.get_recent_messages(session_id, limit=12)
                 await repo.save_message(session_id, "user", user_text, user_id=active_uid)
+
+                if _is_quit_phrase(user_text, settings.assistant_name):
+                    bye_reply = (
+                        f"Goodbye{f', {active_name}' if active_name else ''}! Catch you later."
+                    )
+                    print(f"[{settings.assistant_name}]: {bye_reply}")
+
+                    def _on_bye_speaking() -> None:
+                        nonlocal ai_state
+                        ai_state = "speaking"
+
+                    with contextlib.suppress(Exception):
+                        await speaker.speak(bye_reply, on_playback_start=_on_bye_speaking)
+                    stop_event.set()
+                    break
 
                 ai_state = "thinking"
                 full_reply: list[str] = []
