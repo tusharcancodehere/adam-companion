@@ -49,7 +49,7 @@ project-ai/
 │   ├── config.py            # Settings & editable OS-action allowlist (loaded from .env)
 │   ├── device.py            # Picks GPU (CUDA 12) if ready, or falls back to CPU safely
 │   └── main.py              # Starts all async loops together
-└── tests/                   # Automated pytest suite (39 tests)
+└── tests/                   # Automated pytest suite (49 tests)
 ```
 
 ## Want to Learn More?

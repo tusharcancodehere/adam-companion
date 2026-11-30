@@ -160,3 +160,61 @@ async def test_router_executes_tool_call_and_streams_final_reply() -> None:
     )
     assert calls_seen == [("get_current_datetime", {})]
     assert out == "It is 11:30 AM."
+
+
+async def test_router_drops_tools_on_final_hop() -> None:
+    # Verify that after max_hops tool rounds, the final hop omits tools and yields text.
+    seen_tools: list[Any] = []
+
+    class _FakeFC:
+        def __init__(self, name: str, args: dict[str, Any]) -> None:
+            self.name = name
+            self.args = args
+
+    class _ToolChunk:
+        def __init__(self, text: str | None = None, fcs: list[Any] | None = None) -> None:
+            self.text = text
+            self.function_calls = fcs
+            self.candidates = []
+
+    class _LoopingModels:
+        def __init__(self) -> None:
+            self.turn = 0
+
+        async def generate_content_stream(self, model, contents, config):
+            self.turn += 1
+            seen_tools.append(getattr(config, "tools", None))
+            if self.turn <= 4:
+                turn_idx = self.turn
+
+                async def _tool_gen():
+                    yield _ToolChunk(fcs=[_FakeFC("ping", {"hop": turn_idx})])
+
+                return _tool_gen()
+
+            async def _final_gen():
+                yield _ToolChunk(text="Final synthesized answer.")
+
+            return _final_gen()
+
+    client = type("Client", (), {"aio": type("AIO", (), {"models": _LoopingModels()})()})()
+    router = GenAIRouter(api_keys=["k1"], model_chain=["m1"], client_factory=lambda _: client)
+
+    async def _exec(name: str, args: dict[str, Any]) -> dict[str, Any]:
+        return {"ok": True}
+
+    out = "".join(
+        [
+            c
+            async for c in router.stream_response(
+                [{"role": "user", "parts": [{"text": "Loop tools"}]}],
+                "sys",
+                tools=["dummy-tool"],
+                tool_executor=_exec,
+            )
+        ]
+    )
+    assert len(seen_tools) == 5
+    assert all(t == ["dummy-tool"] for t in seen_tools[:4])
+    assert seen_tools[4] is None
+    assert out == "Final synthesized answer."

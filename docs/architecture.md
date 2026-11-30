@@ -23,8 +23,8 @@ flowchart LR
 - **RoboEyes (`robo_eyes.py`):** Draws Adam's full-screen eyes at your monitor's native refresh rate (`>= 60 Hz`)—blinking naturally, following your movement, glancing around when idle, and showing thinking/speaking/mood animations.
 
 ### 2. Ears, Voice & Audio FX (`src/ai_assistant/audio/`)
-- **Ears (`listener.py`):** Uses a `~192 ms` pre-roll buffer with Silero VAD, requires at least `~160 ms` of voiced audio (ignoring mic pops/clicks), and transcribes locally with `faster-whisper` (`beam_size=3` + silence padding). While muted during TTS, monitors sustained high-RMS audio for voice barge-in. Automatically falls back from CUDA to CPU if CUDA libraries are unavailable.
-- **Voice (`speaker.py`):** `SentenceStreamSplitter` feeds completed sentences into `speak_stream()`, playing 100 ms chunks over a single continuous `sd.OutputStream` so `Space` or voice barge-in interrupts cleanly, with a `180 ms` post-playback echo guard before unmuting the mic. Uses `kokoro-onnx` locally on CUDA/CPU, or `edge-tts` if local voice files aren't present.
+- **Ears (`listener.py`):** Uses a `~192 ms` pre-roll buffer with Silero VAD, requires at least `~160 ms` of voiced audio (ignoring mic pops/clicks), filters low-confidence/noise-hallucination segments, and transcribes locally with `faster-whisper` (`beam_size=3` + silence padding). While muted during TTS, monitors sustained high-RMS audio for voice barge-in. Automatically falls back from CUDA to CPU if CUDA libraries are unavailable.
+- **Voice (`speaker.py`):** `SentenceStreamSplitter` feeds completed sentences into `speak_stream()`, playing 100 ms chunks over a single continuous `sd.OutputStream` so `Space` or voice barge-in interrupts cleanly without deadlocks, with a shielded `180 ms` post-playback echo guard before unmuting the mic. Uses `kokoro-onnx` locally on CUDA/CPU, or `edge-tts` if local voice files aren't present.
 - **Audio FX (`sfx.py`):** Synthesizes subtle sine-harmonic chimes for `wake`, `sleep`, `timer`, and `error` cues with zero external sound files.
 
 ### 3. Thinking, Vision, Tool Calling & Backup Keys (`src/ai_assistant/llm/`)

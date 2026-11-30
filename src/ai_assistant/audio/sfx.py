@@ -32,12 +32,13 @@ def synthesize_cue(kind: CueKind, volume: float = 0.12) -> np.ndarray:
     return np.concatenate(parts)
 
 
-def play_cue(kind: CueKind, enabled: bool = True) -> None:
+def play_cue(kind: CueKind, enabled: bool = True, blocking: bool = False) -> None:
+    # Pass blocking=True on a worker thread inside tts_lock so speech doesn't cut off the chime.
     if not enabled:
         return
     pcm = synthesize_cue(kind)
     with contextlib.suppress(Exception):
-        sd.play(pcm, _SAMPLE_RATE, blocking=False)
+        sd.play(pcm, _SAMPLE_RATE, blocking=blocking)
 
 
 if __name__ == "__main__":

@@ -8,8 +8,10 @@
 - **Subtle Jarvis Audio FX (`src/ai_assistant/audio/sfx.py`):** Synthesized `wake`, `sleep`, `timer`, and `error` chimes.
 - **Cross-Session Long-Term Memory:** `user_memories` SQLite table + `remember_fact` / `recall_facts` / `forget_fact` tools injected into Adam's system prompt.
 - **On-Demand Webcam Vision:** `look_at_camera` tool + `GenAIRouter.analyze_image` for live JPEG frame inspection.
-- **Upgraded Web Search:** DuckDuckGo HTML results fallback when Instant Answer returns empty.
-- **Repo & DevOps Polish:** Added `.env.example`, MIT `LICENSE`, `.github/workflows/ci.yml`, `adam` CLI entrypoint, configurable `vad_threshold`/`silence_chunks_to_end`, and expanded tests (39/39 passing).
+- **Upgraded Web Search:** Google News RSS for live news/headlines + DuckDuckGo Instant Answer and HTML results fallback.
+- **Whisper Noise Filtering:** Filters high `no_speech_prob` / low `avg_logprob` segments and short phantom noise hallucinations.
+- **Hardened Concurrency & Reliability (`BUG-A`..`BUG-J`):** Fixed `speak_stream` abort/error/cancel deadlocks (`_drain_pcm_q`, guaranteed `None` sentinel, shielded echo tail + guaranteed `_mute_event.clear()`), serialized all TTS/cue playback via `_speak_locked`, guarded `turn_done` callbacks, fixed `c_ubyte` desktop battery detection, resolved `.cmd` shims via `shutil.which`, forced final text synthesis at `max_hops`, and hardened `enroll_user` cleanup.
+- **Repo & DevOps Polish:** Added `.env.example`, MIT `LICENSE`, `.github/workflows/ci.yml`, `adam` CLI entrypoint, configurable `vad_threshold`/`silence_chunks_to_end`, `#` comments across all Python files, and expanded tests (49 tests).
 
 ## v0.1.0-beta.1 (2026-11-29)
 
