@@ -19,24 +19,26 @@ async def enroll_user(
 ) -> None:
     # Capture clear single-face frames and store normalized embeddings in SQLite.
     conn = await open_db(settings.db_path)
-    repo = Repository(conn)
-    await repo.init_schema()
-    user_id = await repo.get_or_create_user(name)
-
-    matcher = FaceMatcher(enrolled=[])
-    recognizer = FaceRecognizer(hardware=hardware, matcher=matcher)
-    cam = CameraStream(
-        index=settings.camera_index,
-        width=settings.camera_width,
-        height=settings.camera_height,
-        fps=settings.camera_fps,
-    )
-
+    cam: CameraStream | None = None
     win_title = "Face Enrollment (press Q or Esc to cancel)"
     captured = 0
-    print(f"Enrolling '{name}'. Look naturally at the camera ({samples} samples needed)...")
+    user_id = 0
 
     try:
+        repo = Repository(conn)
+        await repo.init_schema()
+        user_id = await repo.get_or_create_user(name)
+
+        matcher = FaceMatcher(enrolled=[])
+        recognizer = FaceRecognizer(hardware=hardware, matcher=matcher)
+        cam = CameraStream(
+            index=settings.camera_index,
+            width=settings.camera_width,
+            height=settings.camera_height,
+            fps=settings.camera_fps,
+        )
+
+        print(f"Enrolling '{name}'. Look naturally at the camera ({samples} samples needed)...")
         cam.start()
         while captured < samples:
             frame, _ = cam.read()
@@ -84,7 +86,9 @@ async def enroll_user(
             except cv2.error:
                 break
     finally:
-        cam.stop()
+        # Always release camera, OpenCV window, and DB connection on early init/capture failure.
+        if cam is not None:
+            cam.stop()
         cv2.destroyAllWindows()
         await conn.close()
 

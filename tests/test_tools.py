@@ -147,3 +147,44 @@ async def test_web_search_uses_google_news_rss_for_news(monkeypatch) -> None:
     res = await tk.execute("web_search", {"query": "news today"})
     assert res["ok"] is True
     assert "AI Breakthrough Announced" in res["summary"]
+
+
+def test_system_power_status_uses_unsigned_bytes() -> None:
+    # Ensure Win32 BYTE fields (e.g. 255 = unknown) are unsigned, not negative.
+    from ai_assistant.tools.system import _SYSTEM_POWER_STATUS
+
+    pwr = _SYSTEM_POWER_STATUS(
+        ACLineStatus=255,
+        BatteryFlag=255,
+        BatteryLifePercent=255,
+        SystemStatusFlag=1,
+    )
+    assert pwr.BatteryLifePercent == 255
+    assert pwr.ACLineStatus == 255
+
+
+async def test_open_application_resolves_via_shutil_which(monkeypatch) -> None:
+    # Ensure open_application resolves PATH shims via shutil.which with shell=False.
+    import shutil
+    import subprocess
+
+    launched: list[tuple[list[str], bool]] = []
+
+    monkeypatch.setattr(shutil, "which", lambda name: f"C:\\Tools\\{name}.cmd")
+    monkeypatch.setattr(
+        subprocess,
+        "Popen",
+        lambda cmd, shell=False: launched.append((cmd, shell)),
+    )
+
+    cfg = Settings(
+        _env_file=None,
+        enable_os_actions=True,
+        allow_open_apps=True,
+        allowed_apps={"vscode": "code"},
+    )
+    tk = JarvisToolkit(cfg)
+    res = await tk.execute("open_application", {"app_name": "vscode"})
+    assert res["ok"] is True
+    assert res["target"] == "C:\\Tools\\code.cmd"
+    assert launched == [(["C:\\Tools\\code.cmd"], False)]

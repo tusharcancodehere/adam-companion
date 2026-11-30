@@ -24,6 +24,7 @@ from ai_assistant.audio import (  # noqa: E402
     SpeechSpeaker,
     play_cue,
 )
+from ai_assistant.audio.sfx import CueKind  # noqa: E402
 from ai_assistant.config import Settings  # noqa: E402
 from ai_assistant.db import Repository, open_db  # noqa: E402
 from ai_assistant.device import resolve_hardware  # noqa: E402
@@ -305,26 +306,53 @@ async def run_assistant(settings: Settings) -> None:
         eye_tracker = _EyeTransitionState()
         tts_lock = asyncio.Lock()
 
-        async def _on_timer_done(label: str) -> None:
+        async def _speak_locked(
+            text: str,
+            *,
+            end_state: str = "listening",
+            pre_cue: CueKind | None = None,
+            post_cue: CueKind | None = None,
+            eye_animation: EyeAnimation | None = None,
+            suppress_errors: bool = True,
+        ) -> None:
+            # Serialize short spoken replies and cues under tts_lock.
             nonlocal ai_state
+
+            def _on_start() -> None:
+                nonlocal ai_state
+                ai_state = "speaking"
+
+            async with tts_lock:
+                if stop_event.is_set():
+                    return
+                try:
+                    if pre_cue is not None:
+                        await asyncio.to_thread(play_cue, pre_cue, settings.enable_audio_fx, True)
+                    if eye_animation is not None:
+                        eye_tracker.pending_animation = eye_animation
+                    if suppress_errors:
+                        with contextlib.suppress(Exception):
+                            await speaker.speak(text, on_playback_start=_on_start)
+                    else:
+                        await speaker.speak(text, on_playback_start=_on_start)
+                    if post_cue is not None:
+                        # Mute mic during the post-speech chime so it isn't heard as speech.
+                        mute_event.set()
+                        try:
+                            await asyncio.to_thread(
+                                play_cue, post_cue, settings.enable_audio_fx, True
+                            )
+                        finally:
+                            mute_event.clear()
+                finally:
+                    ai_state = end_state
+
+        async def _on_timer_done(label: str) -> None:
             if stop_event.is_set():
                 return
             msg = f"Heads up, your {label} timer is up!"
             print(f"\n[{settings.assistant_name}]: {msg}")
-            async with tts_lock:
-                if stop_event.is_set():
-                    return
-                play_cue("timer", enabled=settings.enable_audio_fx)
-                eye_tracker.pending_animation = "wink"
-
-                def _on_timer_speak() -> None:
-                    nonlocal ai_state
-                    ai_state = "speaking"
-
-                try:
-                    await speaker.speak(msg, on_playback_start=_on_timer_speak)
-                finally:
-                    ai_state = "listening"
+            await _speak_locked(msg, pre_cue="timer", eye_animation="wink", suppress_errors=False)
 
         toolkit = JarvisToolkit(
             settings,
@@ -456,21 +484,14 @@ async def run_assistant(settings: Settings) -> None:
                     if not woke:
                         continue
                     ai_state = "listening"
-                    play_cue("wake", enabled=settings.enable_audio_fx)
                     eye_tracker.pending_animation = "wink"
                     if not rest:
                         print(f"\n[{active_name or 'USER'}]: {user_text}")
                         wake_msg = f"I'm here{f', {active_name}' if active_name else ''}."
                         print(f"[{settings.assistant_name}]: {wake_msg}")
-
-                        def _on_wake_speak() -> None:
-                            nonlocal ai_state
-                            ai_state = "speaking"
-
-                        with contextlib.suppress(Exception):
-                            await speaker.speak(wake_msg, on_playback_start=_on_wake_speak)
-                        ai_state = "listening"
+                        await _speak_locked(wake_msg, pre_cue="wake")
                         continue
+                    play_cue("wake", enabled=settings.enable_audio_fx)
                     user_text = rest
 
                 print(f"\n[{active_name or 'USER'}]: {user_text}")
@@ -482,15 +503,7 @@ async def run_assistant(settings: Settings) -> None:
                 if _is_sleep_phrase(user_text, settings.assistant_name):
                     sleep_msg = "Standing by."
                     print(f"[{settings.assistant_name}]: {sleep_msg}")
-
-                    def _on_sleep_speak() -> None:
-                        nonlocal ai_state
-                        ai_state = "speaking"
-
-                    with contextlib.suppress(Exception):
-                        await speaker.speak(sleep_msg, on_playback_start=_on_sleep_speak)
-                    play_cue("sleep", enabled=settings.enable_audio_fx)
-                    ai_state = "sleeping"
+                    await _speak_locked(sleep_msg, end_state="sleeping", post_cue="sleep")
                     continue
 
                 woke_while_awake, rest_awake = _extract_wake_command(
@@ -499,14 +512,7 @@ async def run_assistant(settings: Settings) -> None:
                 if woke_while_awake and not rest_awake:
                     awake_msg = f"I'm already here{f', {active_name}' if active_name else ''}."
                     print(f"[{settings.assistant_name}]: {awake_msg}")
-
-                    def _on_awake_speak() -> None:
-                        nonlocal ai_state
-                        ai_state = "speaking"
-
-                    with contextlib.suppress(Exception):
-                        await speaker.speak(awake_msg, on_playback_start=_on_awake_speak)
-                    ai_state = "listening"
+                    await _speak_locked(awake_msg)
                     continue
 
                 if _is_quit_phrase(user_text, settings.assistant_name):
@@ -514,13 +520,7 @@ async def run_assistant(settings: Settings) -> None:
                         f"Goodbye{f', {active_name}' if active_name else ''}! Catch you later."
                     )
                     print(f"[{settings.assistant_name}]: {bye_reply}")
-
-                    def _on_bye_speaking() -> None:
-                        nonlocal ai_state
-                        ai_state = "speaking"
-
-                    with contextlib.suppress(Exception):
-                        await speaker.speak(bye_reply, on_playback_start=_on_bye_speaking)
+                    await _speak_locked(bye_reply)
                     stop_event.set()
                     break
 
@@ -530,10 +530,17 @@ async def run_assistant(settings: Settings) -> None:
                 sentence_q: asyncio.Queue[str | None] = asyncio.Queue()
                 splitter = SentenceStreamSplitter()
                 interrupt_event.clear()
+                # Guard against a queued callback firing after finally resets ai_state.
+                turn_done = threading.Event()
 
-                def _on_start_speaking() -> None:
+                def _on_start_speaking(done: threading.Event = turn_done) -> None:
                     nonlocal ai_state
-                    ai_state = "speaking"
+                    if (
+                        not done.is_set()
+                        and not interrupt_event.is_set()
+                        and not stop_event.is_set()
+                    ):
+                        ai_state = "speaking"
 
                 async with tts_lock:
                     tts_task = asyncio.create_task(
@@ -589,6 +596,7 @@ async def run_assistant(settings: Settings) -> None:
                         eye_tracker.error_until = time.perf_counter() + 2.8
                         eye_tracker.pending_animation = "shake"
                     finally:
+                        turn_done.set()
                         interrupt_event.clear()
                         ai_state = "listening"
 

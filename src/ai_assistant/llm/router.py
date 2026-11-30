@@ -115,13 +115,18 @@ class GenAIRouter:
                 emitted_any = False
                 working_contents = list(contents)
                 try:
-                    for _hop in range(4):
+                    max_hops = 4
+                    for hop in range(max_hops + 1):
                         pending_calls: list[Any] = []
                         model_parts: list[Any] = []
+                        hop_cfg = dict(cfg_kwargs)
+                        # Drop tools on the final hop so the model synthesizes a text reply.
+                        if hop == max_hops:
+                            hop_cfg.pop("tools", None)
                         stream = await slot.client.aio.models.generate_content_stream(
                             model=model,
                             contents=working_contents,
-                            config=types.GenerateContentConfig(**cfg_kwargs),
+                            config=types.GenerateContentConfig(**hop_cfg),
                         )
                         async for chunk in stream:
                             fcs = getattr(chunk, "function_calls", None)

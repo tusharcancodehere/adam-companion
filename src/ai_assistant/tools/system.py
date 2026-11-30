@@ -36,11 +36,12 @@ class _MEMORYSTATUSEX(ctypes.Structure):
 
 
 class _SYSTEM_POWER_STATUS(ctypes.Structure):
+    # Win32 BYTE fields are unsigned (255 = unknown); c_byte would misread them as -1.
     _fields_ = [
-        ("ACLineStatus", ctypes.c_byte),
-        ("BatteryFlag", ctypes.c_byte),
-        ("BatteryLifePercent", ctypes.c_byte),
-        ("SystemStatusFlag", ctypes.c_byte),
+        ("ACLineStatus", ctypes.c_ubyte),
+        ("BatteryFlag", ctypes.c_ubyte),
+        ("BatteryLifePercent", ctypes.c_ubyte),
+        ("SystemStatusFlag", ctypes.c_ubyte),
         ("BatteryLifeTime", ctypes.c_ulong),
         ("BatteryFullLifeTime", ctypes.c_ulong),
     ]
@@ -430,9 +431,11 @@ class JarvisToolkit:
         if not target:
             allowed = ", ".join(sorted(self._settings.allowed_apps.keys()))
             return {"ok": False, "error": f"'{key}' is not in allowed_apps ({allowed})."}
+        # Resolve PATH shims (e.g. code.cmd on Windows) without enabling shell=True.
+        resolved = shutil.which(target) or target
         try:
-            await asyncio.to_thread(subprocess.Popen, [target], shell=False)
-            return {"ok": True, "app": key, "target": target}
+            await asyncio.to_thread(subprocess.Popen, [resolved], shell=False)
+            return {"ok": True, "app": key, "target": resolved}
         except OSError as exc:
             return {"ok": False, "error": f"Could not launch {key}: {exc}"}
 

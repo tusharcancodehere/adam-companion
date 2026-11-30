@@ -1,6 +1,7 @@
 # Human-like neural TTS speaker (kokoro-onnx primary, edge-tts fallback).
 
 import asyncio
+import contextlib
 import io
 import re
 import threading
@@ -103,6 +104,7 @@ class SpeechSpeaker:
             return abort_play.is_set() or (interrupt_event is not None and interrupt_event.is_set())
 
         async def _synth_worker() -> None:
+            cancelled = False
             try:
                 while not _is_aborted():
                     sentence = await sentences.get()
@@ -115,8 +117,12 @@ class SpeechSpeaker:
                     if pcm is not None and not _is_aborted():
                         await pcm_q.put(pcm)
             except asyncio.CancelledError:
+                cancelled = True
                 return
-            await pcm_q.put(None)
+            finally:
+                # Always send None sentinel on normal exit or error so _play_worker never deadlocks.
+                if not cancelled and not _is_aborted():
+                    await pcm_q.put(None)
 
         def _play_worker(loop: asyncio.AbstractEventLoop) -> None:
             stream: sd.OutputStream | None = None
@@ -154,33 +160,49 @@ class SpeechSpeaker:
                     stream.stop()
                     stream.close()
 
-        self._mute_event.set()
-        loop = asyncio.get_running_loop()
-        synth_task = asyncio.create_task(_synth_worker())
-        clean_exit = False
-        try:
-            await asyncio.to_thread(_play_worker, loop)
-            await synth_task
-            clean_exit = True
-        except asyncio.CancelledError:
-            abort_play.set()
-            raise
-        finally:
-            abort_play.set()
-            if not synth_task.done():
-                synth_task.cancel()
+        def _drain_pcm_q() -> None:
             while not pcm_q.empty():
                 try:
                     pcm_q.get_nowait()
                 except asyncio.QueueEmpty:
                     break
+
+        self._mute_event.set()
+        loop = asyncio.get_running_loop()
+        synth_task = asyncio.create_task(_synth_worker())
+        play_fut = loop.run_in_executor(None, _play_worker, loop)
+        clean_exit = False
+        try:
+            # Shield play_fut so cancellation unblocks _play_worker instead of leaking the thread.
+            await asyncio.shield(play_fut)
+            # Skip awaiting synth_task on abort because it may be blocked on a full pcm_q.
+            if not _is_aborted():
+                await synth_task
+            clean_exit = True
+        except BaseException:
+            # Drain pcm_q and push None sentinel so _play_worker exits and releases OutputStream.
+            abort_play.set()
+            _drain_pcm_q()
+            with contextlib.suppress(asyncio.QueueFull):
+                pcm_q.put_nowait(None)
+            await asyncio.gather(play_fut, return_exceptions=True)
+            raise
+        finally:
+            abort_play.set()
+            if not synth_task.done():
+                synth_task.cancel()
+            _drain_pcm_q()
             await asyncio.gather(synth_task, return_exceptions=True)
-            if clean_exit:
-                # Brief post-playback tail guard so speaker room echo isn't captured as speech.
-                await asyncio.sleep(0.18)
-            self._mute_event.clear()
+            try:
+                if clean_exit:
+                    # Brief post-playback tail guard so speaker room echo isn't captured as speech.
+                    await asyncio.sleep(0.18)
+            finally:
+                # Always unmute even if cancelled during the tail sleep.
+                self._mute_event.clear()
 
     async def _synthesize(self, text: str) -> tuple[np.ndarray, int] | None:
+        # Synthesize text with local Kokoro ONNX when available, falling back to Edge TTS.
         if self._kokoro is not None:
             samples, sample_rate = await asyncio.to_thread(
                 self._kokoro.create,

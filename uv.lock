@@ -13,8 +13,8 @@ required-markers = [
 overrides = [{ name = "onnxruntime-gpu", specifier = ">=1.19.0,<1.21.0" }]
 
 [[package]]
-name = "ai-assistant"
-version = "0.1.0"
+name = "adam-companion"
+version = "0.1.0b1"
 source = { editable = "." }
 dependencies = [
     { name = "aiosqlite" },
