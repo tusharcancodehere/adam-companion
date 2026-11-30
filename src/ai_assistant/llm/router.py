@@ -130,10 +130,20 @@ class GenAIRouter:
                                 cands = getattr(chunk, "candidates", None) or []
                                 if cands and getattr(cands[0], "content", None):
                                     model_parts.extend(cands[0].content.parts or [])
-                            text = getattr(chunk, "text", None)
-                            if text:
-                                emitted_any = True
-                                yield text
+                                continue
+                            # Read text parts directly to avoid SDK non-text warnings.
+                            cands = getattr(chunk, "candidates", None) or []
+                            if cands and getattr(cands[0], "content", None):
+                                for part in cands[0].content.parts or []:
+                                    p_text = getattr(part, "text", None)
+                                    if p_text and not getattr(part, "thought", False):
+                                        emitted_any = True
+                                        yield p_text
+                            else:
+                                text = getattr(chunk, "text", None)
+                                if text:
+                                    emitted_any = True
+                                    yield text
 
                         if not pending_calls or tool_executor is None:
                             break

@@ -11,6 +11,7 @@ import subprocess
 import urllib.parse
 import urllib.request
 import webbrowser
+import xml.etree.ElementTree as ET
 from collections.abc import Awaitable, Callable
 from datetime import datetime
 from typing import Any
@@ -106,24 +107,52 @@ def _clean_html(raw: str) -> str:
     return " ".join(html.unescape(_HTML_TAG_RE.sub(" ", raw)).split())
 
 
+def _fetch_google_news(query: str, headers: dict[str, str]) -> list[str]:
+    q_low = query.lower()
+    if q_low in ("news", "news today", "latest news", "top news", "headlines"):
+        rss_url = "https://news.google.com/rss?hl=en-US&gl=US&ceid=US:en"
+    else:
+        rss_url = "https://news.google.com/rss/search?" + urllib.parse.urlencode(
+            {"q": query, "hl": "en-US", "gl": "US", "ceid": "US:en"}
+        )
+    req = urllib.request.Request(rss_url, headers=headers)
+    with urllib.request.urlopen(req, timeout=5.0) as resp:
+        root = ET.fromstring(resp.read())
+    titles = [item.findtext("title", "").strip() for item in root.findall(".//item")[:4]]
+    return [t for t in titles if t]
+
+
 def _fetch_ddg_summary(query: str) -> dict[str, Any]:
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
-    url = "https://api.duckduckgo.com/?" + urllib.parse.urlencode(
-        {"q": query, "format": "json", "no_html": "1", "skip_disambig": "1"}
-    )
-    req = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(req, timeout=4.0) as resp:
-        data = json.loads(resp.read().decode("utf-8", errors="replace"))
     snippets: list[str] = []
-    if data.get("AbstractText"):
-        snippets.append(str(data["AbstractText"]))
-    if data.get("Answer"):
-        snippets.append(str(data["Answer"]))
-    for topic in data.get("RelatedTopics", [])[:3]:
-        if isinstance(topic, dict) and topic.get("Text"):
-            snippets.append(str(topic["Text"]))
+    source = ""
 
-    # Fall back to DuckDuckGo HTML results for current news/events where Instant Answer is empty.
+    # Use Google News RSS directly for news/headline queries.
+    if any(k in query.lower() for k in ("news", "headline", "today", "latest")):
+        try:
+            snippets.extend(_fetch_google_news(query, headers))
+            if snippets:
+                source = "https://news.google.com"
+        except Exception:
+            pass
+
+    if not snippets:
+        url = "https://api.duckduckgo.com/?" + urllib.parse.urlencode(
+            {"q": query, "format": "json", "no_html": "1", "skip_disambig": "1"}
+        )
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=4.0) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        source = str(data.get("AbstractURL") or "")
+        if data.get("AbstractText"):
+            snippets.append(str(data["AbstractText"]))
+        if data.get("Answer"):
+            snippets.append(str(data["Answer"]))
+        for topic in data.get("RelatedTopics", [])[:3]:
+            if isinstance(topic, dict) and topic.get("Text"):
+                snippets.append(str(topic["Text"]))
+
+    # Fall back to DuckDuckGo HTML results, then Google News RSS if still empty.
     if not snippets:
         html_url = "https://html.duckduckgo.com/html/?" + urllib.parse.urlencode({"q": query})
         html_req = urllib.request.Request(html_url, headers=headers)
@@ -136,10 +165,16 @@ def _fetch_ddg_summary(query: str) -> dict[str, Any]:
             if len(snippets) >= 4:
                 break
 
+    if not snippets:
+        try:
+            snippets.extend(_fetch_google_news(query, headers))
+        except Exception:
+            pass
+
     return {
         "query": query,
         "summary": " | ".join(snippets) if snippets else "No web results found.",
-        "source": data.get("AbstractURL") or "",
+        "source": source,
     }
 
 

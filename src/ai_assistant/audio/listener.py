@@ -13,6 +13,21 @@ from silero_vad import load_silero_vad
 
 from ai_assistant.device import HardwareProfile, resolve_hardware
 
+_NOISE_HALLUCINATIONS = frozenset(
+    {
+        "and",
+        "the",
+        "you",
+        "uh",
+        "um",
+        "ah",
+        "oh",
+        "thanks for watching",
+        "thank you for watching",
+        "subscribe",
+    }
+)
+
 
 class SpeechListener:
     # Captures 16 kHz mic audio, segments speech with Silero VAD, and transcribes locally.
@@ -193,7 +208,22 @@ class SpeechListener:
             no_speech_threshold=0.6,
             log_prob_threshold=-1.0,
         )
-        return " ".join(seg.text.strip() for seg in segments).strip()
+        kept: list[str] = []
+        for seg in segments:
+            if getattr(seg, "no_speech_prob", 0.0) > 0.55:
+                continue
+            if getattr(seg, "avg_logprob", 0.0) < -1.0:
+                continue
+            txt = seg.text.strip()
+            if txt:
+                kept.append(txt)
+        result = " ".join(kept).strip()
+        norm = result.lower().strip(".,!? ")
+        if norm in _NOISE_HALLUCINATIONS:
+            return ""
+        if norm == "thank you" and len(audio) < int(self.SAMPLE_RATE * 0.75):
+            return ""
+        return result
 
     def _transcribe_and_emit(self, audio: np.ndarray) -> None:
         # Ignore tiny accidental clicks under 0.35s

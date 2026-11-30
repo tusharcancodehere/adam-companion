@@ -147,3 +147,29 @@ async def test_run_assistant_cleans_up_db_on_startup_error(tmp_path, monkeypatch
     with sqlite3.connect(db_file) as con:
         row = con.execute("SELECT ended_at FROM sessions LIMIT 1").fetchone()
         assert row is not None and row[0] is not None
+
+
+def test_run_whisper_filters_noise_hallucinations() -> None:
+    obj = SpeechListener.__new__(SpeechListener)
+
+    class _FakeSeg:
+        def __init__(self, text: str, no_speech_prob: float = 0.1, avg_logprob: float = -0.2):
+            self.text = text
+            self.no_speech_prob = no_speech_prob
+            self.avg_logprob = avg_logprob
+
+    class _FakeWhisper:
+        def __init__(self, segs):
+            self._segs = segs
+
+        def transcribe(self, *args, **kwargs):
+            return self._segs, None
+
+    obj._whisper = _FakeWhisper([_FakeSeg("and", no_speech_prob=0.1)])
+    assert obj._run_whisper(np.zeros(8000, dtype=np.float32)) == ""
+
+    obj._whisper = _FakeWhisper([_FakeSeg("Thank you.", no_speech_prob=0.1)])
+    assert obj._run_whisper(np.zeros(8000, dtype=np.float32)) == ""
+
+    obj._whisper = _FakeWhisper([_FakeSeg("Hello Adam", no_speech_prob=0.05)])
+    assert obj._run_whisper(np.zeros(16000, dtype=np.float32)) == "Hello Adam"

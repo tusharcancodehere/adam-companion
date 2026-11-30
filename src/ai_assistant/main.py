@@ -460,6 +460,16 @@ async def run_assistant(settings: Settings) -> None:
                     eye_tracker.pending_animation = "wink"
                     if not rest:
                         print(f"\n[{active_name or 'USER'}]: {user_text}")
+                        wake_msg = f"I'm here{f', {active_name}' if active_name else ''}."
+                        print(f"[{settings.assistant_name}]: {wake_msg}")
+
+                        def _on_wake_speak() -> None:
+                            nonlocal ai_state
+                            ai_state = "speaking"
+
+                        with contextlib.suppress(Exception):
+                            await speaker.speak(wake_msg, on_playback_start=_on_wake_speak)
+                        ai_state = "listening"
                         continue
                     user_text = rest
 
@@ -470,8 +480,33 @@ async def run_assistant(settings: Settings) -> None:
                 await repo.save_message(session_id, "user", user_text, user_id=active_uid)
 
                 if _is_sleep_phrase(user_text, settings.assistant_name):
+                    sleep_msg = "Standing by."
+                    print(f"[{settings.assistant_name}]: {sleep_msg}")
+
+                    def _on_sleep_speak() -> None:
+                        nonlocal ai_state
+                        ai_state = "speaking"
+
+                    with contextlib.suppress(Exception):
+                        await speaker.speak(sleep_msg, on_playback_start=_on_sleep_speak)
                     play_cue("sleep", enabled=settings.enable_audio_fx)
                     ai_state = "sleeping"
+                    continue
+
+                woke_while_awake, rest_awake = _extract_wake_command(
+                    user_text, settings.assistant_name
+                )
+                if woke_while_awake and not rest_awake:
+                    awake_msg = f"I'm already here{f', {active_name}' if active_name else ''}."
+                    print(f"[{settings.assistant_name}]: {awake_msg}")
+
+                    def _on_awake_speak() -> None:
+                        nonlocal ai_state
+                        ai_state = "speaking"
+
+                    with contextlib.suppress(Exception):
+                        await speaker.speak(awake_msg, on_playback_start=_on_awake_speak)
+                    ai_state = "listening"
                     continue
 
                 if _is_quit_phrase(user_text, settings.assistant_name):

@@ -123,3 +123,27 @@ async def test_toolkit_look_at_camera() -> None:
     assert res["ok"] is True
     assert "blue coffee mug" in res["observation"]
     assert vr.seen_bytes > 100 and vr.seen_prompt == "What am I holding?"
+
+
+async def test_web_search_uses_google_news_rss_for_news(monkeypatch) -> None:
+    import io
+    import urllib.request
+
+    class _Resp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self.close()
+
+    def _fake_urlopen(req, timeout=5.0):
+        assert "news.google.com/rss" in req.full_url
+        return _Resp(
+            b"<rss><channel><item><title>AI Breakthrough Announced</title></item></channel></rss>"
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+    tk = JarvisToolkit(Settings(_env_file=None))
+    res = await tk.execute("web_search", {"query": "news today"})
+    assert res["ok"] is True
+    assert "AI Breakthrough Announced" in res["summary"]
